@@ -51,12 +51,9 @@ platform's reputation.
 | MX 10 | `bounce.H` | `feedback-smtp.<region>.amazonses.com` | both; custom MAIL FROM |
 | TXT | `bounce.H` | `v=spf1 include:amazonses.com -all` | both |
 
-Domain Connect: the domain service's current one-click templates expect DKIM as
-one CNAME and no DMARC or bounce records. This set is TXT DKIM plus DMARC and
-the bounce MX/SPF, which works through the Cloudflare API connection and by
-hand, but needs a template with these records (Domain Connect templates allow
-TXT and MX with variables) or a delegated-DKIM mode (CNAME into a mail-owned
-zone, which needs mail to write that zone). Open decision.
+Domain Connect: the domain service's one-click templates match this TXT/MX set.
+Delegating DKIM by CNAME into a mail-owned zone (rotation without customer DNS
+changes) remains an open decision; it needs mail to write that zone.
 
 ## State and isolation
 
@@ -129,6 +126,15 @@ active and verified by SES; every other external-mail rule is unchanged.
 | `MAIL_DMARC_REPORT_ADDRESS` | unset | adds `rua=mailto:` |
 | `PLATFORM_DOMAINS` | `visca.ai` (+ `OPENAGENT_MAIL_DOMAIN`) | never customer domains |
 | `DOMAIN_SERVICE_URL`, `DOMAIN_SERVICE_TOKEN_URL`, `DOMAIN_SERVICE_CLIENT_ID`, `DOMAIN_SERVICE_CLIENT_SECRET`, `DOMAIN_SERVICE_RESOURCE` | unset | `GET /hostnames/{h}` with scope `domains:resolve`; unset means no customer domain is ever active |
+
+Agreed values with the domain service: `DOMAIN_USES_JWT_AUDIENCE` =
+`https://mail.visca.ai/internal` (Stage `https://mail.stage.visca.ai/internal`),
+equal to its `DOMAINS_MAIL_RESOURCE`; scope `mail:domain-uses`. `DOMAIN_SERVICE_URL`
+= `http://domains.lrai-domains.svc:8080/v1` (Stage namespace `lrai-domains-stage`),
+`DOMAIN_SERVICE_RESOURCE` = `https://api.visca.ai`. Its webhook endpoint for mail is
+`{mail}/v1/domain-events`, purposes `agent_mail` and `system_mail`, secret
+`DOMAIN_EVENTS_WEBHOOK_SECRET`. The domain service's Domain Connect templates carry
+this exact TXT/MX record set.
 
 AWS credentials come from the SDK's default chain (for the Azure cluster: web
 identity federation, `AWS_ROLE_ARN` + `AWS_WEB_IDENTITY_TOKEN_FILE`). SES must
