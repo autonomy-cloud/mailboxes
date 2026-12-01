@@ -52,13 +52,22 @@ and a failed check refuses the send.
   - *Names* (people, teams, organizations, titles, `sender_name`) allow a dotted
     word (`Acme.io`, `Studio 2.0`) but refuse what makes a working link or
     address: a scheme, `www.`, `@`, `/ \ ? # % =`, or a word over 32 characters
-    (`paypal.com/login`, `a@b.co`), or the platform's name (`visca`).
+    (`paypal.com/login`, `a@b.co`).
     Fullwidth and look-alike dots, slashes, colons and at signs count as
     their ASCII forms. In HTML a zero-width space follows each
     dot inside a word, so clients do not link `Acme.io`; names are never links.
   - *Free text* (`invitee_note`, `summary`, `message_preview`, `starts`) also
     refuses any dotted name ending in letters (`acme.io`).
   - Addresses are only accepted in typed fields (`requester_email`, `reply_to`).
+- **Brand words.** No caller-written name or text (`sender_name`, names,
+  titles, notes, summaries, previews) may use a word from
+  `SYSTEM_MAIL_BRAND_WORDS` (default `visca`) unless the owner is listed in
+  `SYSTEM_MAIL_BRAND_NAME_OWNERS` (the platform's own organizations). The match
+  is on the word, after folding case, accents, width, Cyrillic/Greek look-alikes
+  and digit swaps (`VISCA`, `Vísca`, `V1SCA`, `ViscaSupport`, `visca-billing`), not
+  on letters inside another word (`Viscacha`, `Viscardi`). Refused with
+  `422 brand_name_not_allowed`; the message names the field. Retrying cannot
+  help: the person must choose another name.
 - **Links** (URL variables only, https, no credentials, and no whitespace,
   controls, quotes, `<`, `>`, `\` or `{}|^`): the parsed URL's `href` is what is
   checked and what goes into `href`, the text part and `List-Unsubscribe`, never
@@ -143,7 +152,7 @@ Idempotency-Key: <optional, 1-128 visible ASCII>
   "to": "person@example.com", "variables": {…}, "sender_name"?: "Acme", "sender_hostname"?: "send.acme.com",
   "reply_to"?: "inviter@example.com" }
 → 202 { "message_id": "…", "sender": { "address": "noreply@send.acme.com", "name": "Acme", "kind": "custom", "hostname": "send.acme.com" } }
-→ 409 organization_sending_paused | 422 link_not_allowed | owner_incomplete | idempotency_key_reused | 429 rate_limited
+→ 409 organization_sending_paused | 422 link_not_allowed | brand_name_not_allowed | owner_incomplete | idempotency_key_reused | 429 rate_limited
 
 POST /v1/organization-mailboxes/ensure  {tenant_id, organization_id, mailbox_id, display_name, aliases[]}
 POST /v1/organization-mailboxes/retire  {tenant_id, organization_id, mailbox_id}
@@ -203,6 +212,8 @@ active and verified by SES; every other external-mail rule is unchanged.
 | `SES_TENANT_PREFIX` | `visca-org-` | SES tenant per organization |
 | `SYSTEM_MAIL_PLATFORM_FROM` | `noreply@send.visca.ai` | fallback sender; must be under `PLATFORM_DOMAINS`; its display name is always the product's |
 | `SYSTEM_MAIL_LINK_HOSTS` | `town=town.visca.ai,town-gateway.visca.ai cast=cast.latticeruntime.com` | exact link hosts per product; Stage: `town=town.stage.visca.ai,town-gateway.stage.visca.ai cast=workspace.stage.latticeruntime.com` |
+| `SYSTEM_MAIL_BRAND_WORDS` | `visca` | words callers may not use in names or text |
+| `SYSTEM_MAIL_BRAND_NAME_OWNERS` | empty | `<tenant_id>:<organization_id>` pairs (Visca's own organizations) allowed to use them |
 | `SYSTEM_MAIL_LIMIT_PER_ORGANIZATION` / `_PER_PRODUCT_WITHOUT_ORGANIZATION` / `_PER_RECIPIENT` | `500` / `2000` / `20` | per hour, per replica |
 | `SYSTEM_MAIL_LOCAL_PART` | `noreply` | customer sender local part |
 | `MAIL_DKIM_SELECTOR_PREFIX` / `MAIL_FROM_LABEL` | `visca` / `bounce` | |

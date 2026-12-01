@@ -42,6 +42,8 @@ const config: GatewayConfig = {
     platformFromAddress: 'noreply@send.visca.ai',
     systemMailLocalPart: 'noreply',
     systemMailLinkHosts: { town: ['town.visca.ai'], cast: [], mail: [] },
+    systemMailBrandWords: ['visca'],
+    systemMailBrandNameOwners: new Set<string>(),
     systemMailLimits: { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 1000 },
   },
 };

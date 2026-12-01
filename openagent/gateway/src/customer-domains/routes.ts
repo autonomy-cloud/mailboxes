@@ -15,6 +15,7 @@ import { HostnameRefusedError, isOpaqueId } from './hostnames.js';
 import type { CustomerDomains } from './index.js';
 import { SendingPausedError } from './sending-provider.js';
 import {
+  BrandNameRefusedError,
   IdempotencyKeyReusedError,
   OwnerIncompleteError,
   RateLimitedError,
@@ -238,6 +239,7 @@ function mapError(error: unknown): { status: number; code: string; message: stri
   if (error instanceof RateLimitedError) {
     return { status: 429, code: 'rate_limited', message: error.message, retryAfterSeconds: error.retryAfterSeconds };
   }
+  if (error instanceof BrandNameRefusedError) return { status: 422, code: 'brand_name_not_allowed', message: error.message };
   if (error instanceof IdempotencyKeyReusedError) return { status: 422, code: 'idempotency_key_reused', message: error.message };
   if (error instanceof TemplateLinkRefusedError) return { status: 422, code: 'link_not_allowed', message: error.message };
   if (error instanceof OwnerIncompleteError) return { status: 422, code: 'owner_incomplete', message: error.message };

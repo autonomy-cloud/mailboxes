@@ -24,6 +24,8 @@ const config: CustomerDomainsConfig = {
   platformFromAddress: 'noreply@send.visca.ai',
   systemMailLocalPart: 'noreply',
   systemMailLinkHosts: { town: ['town.visca.ai'], cast: [], mail: [] },
+  systemMailBrandWords: ['visca'],
+  systemMailBrandNameOwners: new Set<string>(),
   systemMailLimits: { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 2 },
 };
 
@@ -209,6 +211,21 @@ describe('system mail limits and idempotency routes', () => {
     const sent = await call('/v1/system-mail/send', { body: { ...body, sender_name: 'Acme Security' }, token: townToken });
     expect(await sent.json()).toMatchObject({ sender: { kind: 'platform', name: 'Town' } });
     expect(provider.sent.at(-1)?.from.name).toBe('Town');
+  });
+});
+
+describe('brand name route', () => {
+  it('answers 422 brand_name_not_allowed with the field', async () => {
+    const { call } = await start();
+    const response = await call('/v1/system-mail/send', {
+      token: townToken,
+      body: {
+        template: 'invitation', to: 'n@example.com',
+        variables: { inviter_name: 'Visca Security', organization_name: 'Acme', accept_url: 'https://town.visca.ai/i' },
+      },
+    });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: 'brand_name_not_allowed', message: expect.stringContaining('inviter_name') });
   });
 });
 

@@ -4,6 +4,7 @@ import { DomainUseService } from './domain-uses.js';
 import { FakeResolver, FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
 import { SendingPausedError } from './sending-provider.js';
 import {
+  BrandNameRefusedError,
   IdempotencyKeyReusedError,
   OwnerIncompleteError,
   RateLimitedError,
@@ -37,6 +38,8 @@ async function setup(limits: Partial<typeof LIMITS> = {}) {
       localPart: 'noreply',
       productLinkHosts: { town: ['town.visca.ai'], cast: ['cast.example.com'], mail: [] },
       limits: { ...LIMITS, ...limits },
+      brandWords: ['visca'],
+      brandNameOwners: new Set([ownerKey({ tenantId: 'default', organizationId: 'org_visca' })]),
     },
     now: () => now,
     log: (entry) => logs.push(entry),
@@ -425,10 +428,55 @@ describe('look-alike links in text', () => {
     for (const text of ['see evil.example.', 'evil\u3002example', 'https\uff1a//evil.example']) {
       expect(() => plainText(160).parse(text), text).toThrow();
     }
-    for (const name of ['bit.ly\uff0fabc', 'bit.ly\u2215abc', 'Visca Security', 'VISCA billing']) {
+    for (const name of ['bit.ly\uff0fabc', 'bit.ly\u2215abc']) {
       expect(() => nameText(64).parse(name), name).toThrow();
     }
     expect(nameText(64).parse('Acme.io')).toBe('Acme.io');
+  });
+});
+
+describe('brand names', () => {
+  const invite = (organization_name: string, owner?: string, extra: Record<string, unknown> = {}) => systemMailSendSchema.parse({
+    ...(owner ? { tenant_id: 'default', organization_id: owner } : {}),
+    template: 'invitation', to: 'n@example.com', ...extra,
+    variables: { inviter_name: 'Ada', organization_name, accept_url: 'https://town.visca.ai/i' },
+  });
+
+  it('lets the platform\'s own organizations use the brand', async () => {
+    const { mail, provider } = await setup();
+    await mail.send('town', invite('Visca Engineering', 'org_visca'));
+    await mail.send('town', invite('Visca', 'org_visca', { sender_name: 'Visca' }));
+    expect(provider.sent).toHaveLength(2);
+  });
+
+  it('refuses the brand for any other owner, without an owner, and in the same org id under another tenant', async () => {
+    const { mail, provider } = await setup();
+    for (const request of [
+      invite('Visca Security', 'org_acme'),
+      invite('Visca Security'),
+      { ...invite('Visca Security', 'org_visca'), tenant_id: 'enterprise1' },
+      invite('Acme', 'org_acme', { sender_name: 'Visca Support' }),
+    ]) {
+      await expect(mail.send('town', request)).rejects.toBeInstanceOf(BrandNameRefusedError);
+    }
+    await expect(mail.send('town', systemMailSendSchema.parse({
+      template: 'notification_digest', to: 'n@example.com',
+      variables: {
+        count: 1, items: [{ actor_name: 'Ada', summary: 'Visca billing needs you', url: 'https://town.visca.ai/d' }],
+        more_count: 0, unsubscribe_url: 'https://town.visca.ai/u',
+      },
+    }))).rejects.toMatchObject({ field: 'variables.items[0].summary' });
+    expect(provider.sent).toHaveLength(0);
+  });
+
+  it('matches the word through case, accents, look-alikes and joined words, not mere letters', async () => {
+    const { mail } = await setup();
+    for (const name of ['VISCA team', 'Vísca', 'V\u0456sca Billing', 'V1SCA', '\uff36\uff49\uff53\uff43\uff41', 'ViscaSupport', 'visca-billing', "Visca's team"]) {
+      await expect(mail.send('town', invite(name, 'org_acme')), name).rejects.toBeInstanceOf(BrandNameRefusedError);
+    }
+    for (const name of ['Viscacha Labs', 'Viscardi & Co', 'Discal', 'Avisca']) {
+      await mail.send('town', invite(name, 'org_acme'));
+    }
   });
 });
 

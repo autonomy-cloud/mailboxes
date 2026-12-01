@@ -176,6 +176,18 @@ describe('system mail links and limits', () => {
   });
 });
 
+describe('brand words and owners', () => {
+  it('defaults to visca with no exempt owners and reads owner pairs', () => {
+    const defaults = loadConfig(castNativeEnvironment).customerDomains;
+    expect(defaults.systemMailBrandWords).toEqual(['visca']);
+    expect(defaults.systemMailBrandNameOwners.size).toBe(0);
+    const config = loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_BRAND_NAME_OWNERS: 'default:org_visca, default:org_staff' }).customerDomains;
+    expect(config.systemMailBrandNameOwners.size).toBe(2);
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_BRAND_NAME_OWNERS: 'org_visca' })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_BRAND_WORDS: 'visca.ai' })).toThrow();
+  });
+});
+
 describe('domain event secrets', () => {
   it('accepts a rotation list and refuses short entries', () => {
     const current = 'c'.repeat(32);

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { callerTexts, containsBrandWord } from './brand.js';
 import { resolvesActiveFor, type HostnameResolver } from './domain-service-client.js';
 import type { DomainUseService } from './domain-uses.js';
 import { isOpaqueId, ownerKey, type Owner } from './hostnames.js';
@@ -44,6 +45,10 @@ export type SystemMailSettings = {
   /** Exact link hosts of each product's own sites (no wildcards). */
   productLinkHosts: Readonly<Record<Product, readonly string[]>>;
   limits: SystemMailLimits;
+  /** Brand words callers may not use in names or text (lowercase), e.g. `visca`. */
+  brandWords: readonly string[];
+  /** Owners allowed to use the brand words: the platform's own organizations, as `ownerKey`s. */
+  brandNameOwners: ReadonlySet<string>;
 };
 
 export type SystemMailResult = {
@@ -60,6 +65,13 @@ export class RateLimitedError extends Error {
 }
 
 export class IdempotencyKeyReusedError extends Error {}
+
+/** A caller-written name or text uses the platform's brand; only the platform's own organizations may. */
+export class BrandNameRefusedError extends Error {
+  constructor(readonly field: string) {
+    super(`${field} must not use the platform's name`);
+  }
+}
 
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
@@ -184,6 +196,14 @@ export class SystemMailService {
   async #send(product: Product, request: SystemMailSendRequest): Promise<SystemMailResult> {
     const owner = requestOwner(request);
     const rendered = renderTemplate(request.template, product, request.variables);
+    if (!owner || !this.#settings.brandNameOwners.has(ownerKey(owner))) {
+      const texts = [
+        ...(request.sender_name ? [{ field: 'sender_name', value: request.sender_name }] : []),
+        ...callerTexts(request.variables).map((text) => ({ ...text, field: `variables.${text.field}` })),
+      ];
+      const branded = texts.find((text) => containsBrandWord(text.value, this.#settings.brandWords));
+      if (branded) throw new BrandNameRefusedError(branded.field);
+    }
 
     // A reputation pause stops all of the owner's system mail, whatever the
     // sender would be: it is never moved onto the platform's reputation.

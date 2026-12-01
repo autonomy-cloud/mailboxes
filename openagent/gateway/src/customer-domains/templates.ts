@@ -106,7 +106,6 @@ export function nameText(max: number) {
     .refine((value) => !INVISIBLE.test(value), 'contains control or invisible characters')
     .refine((value) => !MARKUP.test(value), 'must not contain markup')
     .refine((value) => !LINK_PARTS.test(foldLookalikes(value)), 'must not contain a link or an address')
-    .refine((value) => !/visca/iu.test(foldLookalikes(value)), 'must not name the platform')
     .refine((value) => value.split(/\s+/u).every((word) => word.length <= LONGEST_WORD), 'contains a word that is too long');
 }
 

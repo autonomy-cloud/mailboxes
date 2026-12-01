@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { isOpaqueId, ownerKey } from './customer-domains/hostnames.js';
+
 const url = z.string().url().transform((value) => value.replace(/\/$/, ''));
 
 const environmentSchema = z.object({
@@ -60,6 +62,10 @@ const environmentSchema = z.object({
   // Exact hosts each product's system-mail links may use, besides the owner's own active web hostnames:
   // `town=town.visca.ai,town-gateway.visca.ai cast=cast.latticeruntime.com`. No wildcards.
   SYSTEM_MAIL_LINK_HOSTS: z.string().default('town=town.visca.ai,town-gateway.visca.ai cast=cast.latticeruntime.com'),
+  // Words callers may not use in names or text (impersonation), and the owners
+  // (`<tenant_id>:<organization_id>`, the platform's own organizations) that may.
+  SYSTEM_MAIL_BRAND_WORDS: z.string().default('visca'),
+  SYSTEM_MAIL_BRAND_NAME_OWNERS: z.string().default(''),
   // Per gateway replica, per hour.
   SYSTEM_MAIL_LIMIT_PER_ORGANIZATION: z.coerce.number().int().min(1).max(1_000_000).default(500),
   SYSTEM_MAIL_LIMIT_PER_PRODUCT_WITHOUT_ORGANIZATION: z.coerce.number().int().min(1).max(1_000_000).default(2000),
@@ -96,6 +102,8 @@ export type CustomerDomainsConfig = {
   platformFromAddress: string;
   systemMailLocalPart: string;
   systemMailLinkHosts: Readonly<Record<'town' | 'cast' | 'mail', readonly string[]>>;
+  systemMailBrandWords: readonly string[];
+  systemMailBrandNameOwners: ReadonlySet<string>;
   systemMailLimits: { perOwnerPerHour: number; perProductWithoutOwnerPerHour: number; perRecipientPerHour: number };
   domainService?: {
     baseUrl: string;
@@ -263,6 +271,8 @@ function customerDomainsConfig(
     platformFromAddress: parsed.SYSTEM_MAIL_PLATFORM_FROM,
     systemMailLocalPart: parsed.SYSTEM_MAIL_LOCAL_PART,
     systemMailLinkHosts: parseLinkHosts(parsed.SYSTEM_MAIL_LINK_HOSTS),
+    systemMailBrandWords: parseBrandWords(parsed.SYSTEM_MAIL_BRAND_WORDS),
+    systemMailBrandNameOwners: parseBrandNameOwners(parsed.SYSTEM_MAIL_BRAND_NAME_OWNERS),
     systemMailLimits: {
       perOwnerPerHour: parsed.SYSTEM_MAIL_LIMIT_PER_ORGANIZATION,
       perProductWithoutOwnerPerHour: parsed.SYSTEM_MAIL_LIMIT_PER_PRODUCT_WITHOUT_ORGANIZATION,
@@ -281,6 +291,28 @@ function customerDomainsConfig(
         }
       : {}),
   };
+}
+
+export function parseBrandWords(value: string): string[] {
+  const words = [...new Set(value.split(/[\s,]+/u).filter(Boolean).map((word) => word.toLowerCase()))];
+  for (const word of words) {
+    if (!/^\p{Ll}{3,32}$/u.test(word)) throw new Error('SYSTEM_MAIL_BRAND_WORDS entries must be single words of letters');
+  }
+  return words;
+}
+
+/** `<tenant_id>:<organization_id>` pairs, stored as owner keys. */
+export function parseBrandNameOwners(value: string): Set<string> {
+  const owners = new Set<string>();
+  for (const entry of value.split(/[\s,]+/u).filter(Boolean)) {
+    const [tenantId, organizationId, extra] = entry.split(':');
+    if (!tenantId || !organizationId || extra !== undefined ||
+      !isOpaqueId(tenantId) || !isOpaqueId(organizationId)) {
+      throw new Error('SYSTEM_MAIL_BRAND_NAME_OWNERS entries must be <tenant_id>:<organization_id>');
+    }
+    owners.add(ownerKey({ tenantId, organizationId }));
+  }
+  return owners;
 }
 
 export function parseLinkHosts(value: string): Record<'town' | 'cast' | 'mail', string[]> {

@@ -68,6 +68,8 @@ export function createCustomerDomains(input: {
       localPart: config.systemMailLocalPart,
       productLinkHosts: config.systemMailLinkHosts,
       limits: config.systemMailLimits,
+      brandWords: config.systemMailBrandWords,
+      brandNameOwners: config.systemMailBrandNameOwners,
     },
   });
 
