@@ -11,7 +11,7 @@ import {
   systemMailSendSchema,
   TemplateLinkRefusedError,
 } from './system-mail.js';
-import { renderTemplate, type TemplateName } from './templates.js';
+import { nameText, plainText, renderTemplate, type TemplateName } from './templates.js';
 import { ownerKey } from './hostnames.js';
 
 const LIMITS = { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 1000 };
@@ -305,7 +305,7 @@ describe('sender name and variables (M2)', () => {
     const { mail, provider } = await setup();
     const result = await mail.send('town', systemMailSendSchema.parse({
       tenant_id: 'default', organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com',
-      variables: { code: 'AB12', expires_in_minutes: 5 }, sender_name: 'Visca Security',
+      variables: { code: 'AB12', expires_in_minutes: 5 }, sender_name: 'Acme Security',
     }));
     expect(result.sender).toMatchObject({ kind: 'platform', name: 'Town' });
     expect(provider.sent.at(-1)?.from).toEqual({ address: 'noreply@send.visca.ai', name: 'Town' });
@@ -392,6 +392,43 @@ describe('sender name and variables (M2)', () => {
     const { mail } = await setup({ perRecipientPerHour: 1 });
     await expect(mail.send('town', invite('org_acme', 'https://evil.example/x'))).rejects.toBeInstanceOf(TemplateLinkRefusedError);
     await mail.send('town', invite('org_acme', 'https://town.visca.ai/x'));
+  });
+});
+
+describe('URL variables (M4)', () => {
+  const digest = (unsubscribe_url: string) => renderTemplate('notification_digest', 'town', {
+    count: 1, items: [{ actor_name: 'Ada', summary: 'hello', url: 'https://town.visca.ai/x' }], more_count: 0, unsubscribe_url,
+  });
+
+  it('refuses URLs that could add a header target, a header line or a second host', () => {
+    for (const url of [
+      'https://town.visca.ai/u>,<mailto:attacker@evil.example?subject=x',
+      'https://town.visca.ai/u\r\nBcc: victim@example.com',
+      'https://town.visca.ai\\@evil.example/x',
+      'https://town.visca.ai/u x',
+      'https://town.visca.ai/"onclick',
+    ]) {
+      expect(() => digest(url), url).toThrow();
+    }
+  });
+
+  it('uses the parsed URL everywhere: link check, href, text and header', () => {
+    const rendered = digest('https://Town.Visca.ai/unsubscribe/%61?x=1');
+    expect(rendered.headers['List-Unsubscribe']).toBe('<https://town.visca.ai/unsubscribe/%61?x=1>');
+    expect(rendered.links).toContain('https://town.visca.ai/unsubscribe/%61?x=1');
+    expect(rendered.html).toContain('href="https://town.visca.ai/unsubscribe/%61?x=1"');
+  });
+});
+
+describe('look-alike links in text', () => {
+  it('refuses trailing dots, fullwidth dots and slashes, and the platform name', () => {
+    for (const text of ['see evil.example.', 'evil\u3002example', 'https\uff1a//evil.example']) {
+      expect(() => plainText(160).parse(text), text).toThrow();
+    }
+    for (const name of ['bit.ly\uff0fabc', 'bit.ly\u2215abc', 'Visca Security', 'VISCA billing']) {
+      expect(() => nameText(64).parse(name), name).toThrow();
+    }
+    expect(nameText(64).parse('Acme.io')).toBe('Acme.io');
   });
 });
 

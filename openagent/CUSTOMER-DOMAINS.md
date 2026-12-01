@@ -52,12 +52,17 @@ and a failed check refuses the send.
   - *Names* (people, teams, organizations, titles, `sender_name`) allow a dotted
     word (`Acme.io`, `Studio 2.0`) but refuse what makes a working link or
     address: a scheme, `www.`, `@`, `/ \ ? # % =`, or a word over 32 characters
-    (`paypal.com/login`, `a@b.co`). In HTML a zero-width space follows each
+    (`paypal.com/login`, `a@b.co`), or the platform's name (`visca`).
+    Fullwidth and look-alike dots, slashes, colons and at signs count as
+    their ASCII forms. In HTML a zero-width space follows each
     dot inside a word, so clients do not link `Acme.io`; names are never links.
   - *Free text* (`invitee_note`, `summary`, `message_preview`, `starts`) also
     refuses any dotted name ending in letters (`acme.io`).
   - Addresses are only accepted in typed fields (`requester_email`, `reply_to`).
-- **Links** (URL variables only, https, no credentials): an exact host from
+- **Links** (URL variables only, https, no credentials, and no whitespace,
+  controls, quotes, `<`, `>`, `\` or `{}|^`): the parsed URL's `href` is what is
+  checked and what goes into `href`, the text part and `List-Unsubscribe`, never
+  the raw input. A link may point to an exact host from
   `SYSTEM_MAIL_LINK_HOSTS` for the calling product, or a hostname the domain
   service resolves as `purpose: web`, `status: active`, for the same tenant,
   organization and product. On the platform sender only the owner's

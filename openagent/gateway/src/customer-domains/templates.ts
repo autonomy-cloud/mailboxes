@@ -22,14 +22,31 @@ export const PRODUCT_DISPLAY_NAMES: Readonly<Record<Product, string>> = {
   mail: 'Visca',
 };
 
-const httpsUrl = z.string().max(2048).refine((value) => {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password && Boolean(url.hostname);
-  } catch {
-    return false;
-  }
-}, 'must be an https URL');
+// Characters a URL variable may never hold, because they would end an
+// `href`, a header value or a `<…>` list entry, or be read differently by
+// a parser: whitespace, controls, quotes, angle brackets, backslash.
+const URL_UNSAFE = /[\s\u0000-\u001f\u007f-\u009f<>"'`\\{}|^]/u;
+
+/**
+ * An https URL without credentials. The value used everywhere (link check,
+ * `href`, text, headers) is the parsed URL's `href`, never the raw input.
+ */
+const httpsUrl = z.string().max(2048)
+  .refine((value) => !URL_UNSAFE.test(value), 'must not contain whitespace, quotes, brackets or backslashes')
+  .transform((value, context) => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      context.addIssue({ code: 'custom', message: 'must be an https URL' });
+      return z.NEVER;
+    }
+    if (url.protocol !== 'https:' || url.username || url.password || !url.hostname) {
+      context.addIssue({ code: 'custom', message: 'must be an https URL without credentials' });
+      return z.NEVER;
+    }
+    return url.href;
+  });
 
 // C0/C1 controls, zero-width characters and bidirectional overrides/isolates.
 const INVISIBLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/u;
@@ -41,9 +58,18 @@ const MARKUP = /[<>]/u;
 const SCHEME_OR_ADDRESS = /:\/\/|@/u;
 const LETTERS_LABEL = /^\p{L}{2,63}$/u;
 
-export function looksLikeLink(value: string): boolean {
+/** Folds fullwidth and look-alike dots, slashes, colons and at signs to ASCII. */
+function foldLookalikes(value: string): string {
+  return value.normalize('NFKC').replace(/[\u3002\uff0e\uff61\u2024]/gu, '.').replace(/[\u2215\u2044]/gu, '/');
+}
+
+export function looksLikeLink(input: string): boolean {
+  const value = foldLookalikes(input);
   if (SCHEME_OR_ADDRESS.test(value)) return true;
-  for (const token of value.toLowerCase().split(/[^\p{L}\p{N}.-]+/u)) {
+  for (const raw of value.toLowerCase().split(/[^\p{L}\p{N}.-]+/u)) {
+    // `evil.example.` is still a domain name.
+    let token = raw;
+    while (token.endsWith('.')) token = token.slice(0, -1);
     if (token.startsWith('www.')) return true;
     const labels = token.split('.');
     if (labels.length < 2) continue;
@@ -79,7 +105,8 @@ export function nameText(max: number) {
     .refine((value) => !/[\r\n]/u.test(value), 'must be one line')
     .refine((value) => !INVISIBLE.test(value), 'contains control or invisible characters')
     .refine((value) => !MARKUP.test(value), 'must not contain markup')
-    .refine((value) => !LINK_PARTS.test(value), 'must not contain a link or an address')
+    .refine((value) => !LINK_PARTS.test(foldLookalikes(value)), 'must not contain a link or an address')
+    .refine((value) => !/visca/iu.test(foldLookalikes(value)), 'must not name the platform')
     .refine((value) => value.split(/\s+/u).every((word) => word.length <= LONGEST_WORD), 'contains a word that is too long');
 }
 

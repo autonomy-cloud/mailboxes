@@ -206,7 +206,7 @@ describe('system mail limits and idempotency routes', () => {
 
   it('refuses a caller-chosen platform display name by ignoring it', async () => {
     const { call, provider } = await start();
-    const sent = await call('/v1/system-mail/send', { body: { ...body, sender_name: 'Visca Security' }, token: townToken });
+    const sent = await call('/v1/system-mail/send', { body: { ...body, sender_name: 'Acme Security' }, token: townToken });
     expect(await sent.json()).toMatchObject({ sender: { kind: 'platform', name: 'Town' } });
     expect(provider.sent.at(-1)?.from.name).toBe('Town');
   });
