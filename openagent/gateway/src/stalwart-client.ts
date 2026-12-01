@@ -1,7 +1,10 @@
 import type { GatewayConfig } from './config.js';
+import type { Owner } from './customer-domains/hostnames.js';
+import { organizationTenantName } from './customer-domains/store.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveTxt } from 'node:dns/promises';
 import {
+  normalizedImmutableId,
   permanentMailboxAddress,
   workspaceDomain,
   type CastMailboxEnsureInput,
@@ -71,6 +74,8 @@ export type SentCastMailboxMessage = {
   emailId: string;
   submissionId: string;
   messageId: string;
+  // How many recipients were outside this mail server (0 for internal mail).
+  externalRecipientCount: number;
 };
 
 export type InboundMailTelemetryEvent = {
@@ -79,6 +84,15 @@ export type InboundMailTelemetryEvent = {
   emailId: string;
   messageId?: string;
 };
+
+export type CustomerSenderCheck = (
+  senderDomain: string,
+  tenantName: string,
+  tenantId: string,
+) => Promise<boolean>;
+
+/** The message part of a send request, without the owner's identifiers. */
+export type MailboxSendContent = Omit<CastMailboxSendInput, 'workspaceId' | 'agentId' | 'permanentAddress'>;
 
 export type InboundMailForwardResult = 'forwarded' | 'ignored' | 'duplicate';
 
@@ -98,11 +112,68 @@ export type CastDkimRecord = {
   dnsPublished: boolean;
 };
 
-export class ExternalMailDisabledError extends Error {
+export type ExternalMailRefusalCode =
+  | 'external_delivery_disabled'
+  | 'external_sender_not_allowed'
+  | 'external_recipient_limit_exceeded'
+  | 'external_recipient_not_allowed';
+
+// A send that names a recipient outside this mail server and is refused whole,
+// before anything is uploaded or queued. `recipients` lists the refused
+// addresses for the caller; it is never logged.
+export class ExternalMailRefusedError extends Error {
+  readonly code: ExternalMailRefusalCode;
+  readonly recipients: readonly string[];
+
+  constructor(code: ExternalMailRefusalCode, message: string, recipients: readonly string[] = []) {
+    super(message);
+    this.name = 'ExternalMailRefusedError';
+    this.code = code;
+    this.recipients = recipients;
+  }
+}
+
+export class ExternalMailDisabledError extends ExternalMailRefusedError {
   constructor() {
-    super('External email sending is disabled. Only local recipients are allowed.');
+    super('external_delivery_disabled', 'External email sending is disabled. Only local recipients are allowed.');
     this.name = 'ExternalMailDisabledError';
   }
+}
+
+// The relay accepts at most this many recipients on one message.
+export const MAX_EXTERNAL_MESSAGE_RECIPIENTS = 50;
+
+export class MailboxAliasRefusedError extends Error {}
+
+export type OrganizationMailboxEnsureInput = {
+  owner: Owner;
+  mailboxId: string;
+  displayName: string;
+  aliases: string[];
+};
+
+export class InvalidMailboxOwnerError extends Error {}
+
+/**
+ * Platform mail domain of one owner: `org-<organization>-<tenant>.<mail domain>`.
+ * Both ids must already be lowercase letters and digits, so the label is
+ * unambiguous and the same organization id in two tenants never shares it.
+ */
+export function organizationMailDomain(owner: Owner, mailDomain: string): string {
+  for (const [name, value] of [['tenant_id', owner.tenantId], ['organization_id', owner.organizationId]] as const) {
+    if (!/^[a-z0-9]+$/u.test(value)) {
+      throw new InvalidMailboxOwnerError(`${name} must be lowercase letters and digits for mailbox addresses`);
+    }
+  }
+  const label = `org-${owner.organizationId}-${owner.tenantId}`;
+  if (label.length > 63) throw new InvalidMailboxOwnerError('tenant_id and organization_id are too long for a mail domain');
+  return `${label}.${mailDomain.toLowerCase()}`;
+}
+
+export function organizationMailboxAddress(mailboxId: string, owner: Owner, mailDomain: string): string {
+  const normalized = normalizedImmutableId(mailboxId, 'mailboxId');
+  if (normalized.length > 60) throw new Error('mailboxId is too long for a mailbox local part');
+  return `mbx-${normalized}@${organizationMailDomain(owner, mailDomain)}`;
 }
 
 export class StalwartClient {
@@ -111,6 +182,7 @@ export class StalwartClient {
   readonly #resolveTxt: typeof resolveTxt;
   readonly #inboundReplayCache = new Map<string, number>();
   readonly #inboundInFlight = new Map<string, Promise<InboundMailForwardResult>>();
+  #customerSenderCheck: CustomerSenderCheck | undefined;
 
   constructor(
     config: GatewayConfig,
@@ -120,6 +192,17 @@ export class StalwartClient {
     this.#config = config;
     this.#fetch = fetchImplementation;
     this.#resolveTxt = resolveTxtImplementation;
+  }
+
+  /** Installs the policy that admits customer agent domains as external senders. */
+  setCustomerSenderCheck(check: CustomerSenderCheck): void {
+    this.#customerSenderCheck = check;
+  }
+
+  /** One registry method call as the administrator, for the domain-use store. */
+  async registryCall(method: string, arguments_: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const session = await this.#session();
+    return this.#call(session.apiUrl, primaryAccountId(session), method, arguments_);
   }
 
   async isReady(): Promise<boolean> {
@@ -305,19 +388,6 @@ export class StalwartClient {
     await this.#invalidateCaches(session.apiUrl, adminAccountId);
   }
 
-  async ensureBearerAccess(token: string): Promise<void> {
-    if (await this.#hasBearerAccess(token)) return;
-
-    const session = await this.#session();
-    const adminAccountId = primaryAccountId(session);
-    await this.#reloadSettings(session.apiUrl, adminAccountId);
-    await this.#invalidateCaches(session.apiUrl, adminAccountId);
-
-    if (!(await this.#hasBearerAccess(token))) {
-      throw new Error('Stalwart rejected the provisioned agent bearer token');
-    }
-  }
-
   async bootstrapIfNeeded(): Promise<boolean> {
     const session = await this.#session();
     const adminAccountId = primaryAccountId(session);
@@ -348,183 +418,6 @@ export class StalwartClient {
       throw new Error(`Stalwart bootstrap failed: ${JSON.stringify(notUpdated)}`);
     }
     return true;
-  }
-
-  async ensureOpenAgentOidc(): Promise<void> {
-    const session = await this.#session();
-    const adminAccountId = primaryAccountId(session);
-    const domainId = await this.#findDomain(
-      session.apiUrl,
-      adminAccountId,
-      this.#config.mailDomain,
-    );
-    if (!domainId) {
-      throw new Error(`Stalwart domain ${this.#config.mailDomain} is not configured`);
-    }
-
-    const query = await this.#call(session.apiUrl, adminAccountId, 'x:Directory/query', {});
-    const directoryIds = stringIds(query.ids);
-    let directoryId: string | undefined;
-    let directories: Record<string, unknown>[] = [];
-    if (directoryIds.length > 0) {
-      const get = await this.#call(session.apiUrl, adminAccountId, 'x:Directory/get', {
-        ids: directoryIds,
-      });
-      directories = Array.isArray(get.list) ? get.list.filter(isRecord) : [];
-      const existing = directories.find(
-        (entry) => entry['@type'] === 'Oidc' && entry.issuerUrl === this.#config.identityIssuer,
-      );
-      if (isRecord(existing) && typeof existing.id === 'string') {
-        directoryId = existing.id;
-      }
-    }
-
-    if (!directoryId) {
-      const created = await this.#call(session.apiUrl, adminAccountId, 'x:Directory/set', {
-        create: {
-          openagent: {
-            '@type': 'Oidc',
-            description: 'OpenAgent Identity',
-            issuerUrl: this.#config.identityIssuer,
-            requireAudience: this.#config.mailAudience,
-            requireScopes: Object.fromEntries(
-              this.#config.requiredScopes.map((scope) => [scope, true]),
-            ),
-            claimUsername: 'agent_email',
-            claimName: 'agent_name',
-          },
-        },
-      });
-      const notCreated = asRecord(created.notCreated);
-      if (Object.keys(notCreated).length > 0) {
-        throw new Error(`Stalwart OIDC directory creation failed: ${JSON.stringify(notCreated)}`);
-      }
-      directoryId = requiredString(
-        asRecord(asRecord(created.created).openagent).id,
-        'created directory id',
-      );
-    }
-
-    const canonicalOidc = {
-      description: 'OpenAgent Identity',
-      issuerUrl: this.#config.identityIssuer,
-      requireAudience: this.#config.mailAudience,
-      requireScopes: Object.fromEntries(this.#config.requiredScopes.map((scope) => [scope, true])),
-      claimUsername: 'agent_email',
-      claimName: 'agent_name',
-    };
-
-    const legacyUpdates = Object.fromEntries(
-      directories
-        .filter(
-          (entry) =>
-            entry.id !== directoryId &&
-            entry['@type'] === 'Oidc' &&
-            entry.description === 'OpenAgent Identity',
-        )
-        .map((entry) => [requiredString(entry.id, 'legacy directory id'), canonicalOidc]),
-    );
-    if (Object.keys(legacyUpdates).length > 0) {
-      const normalized = await this.#call(session.apiUrl, adminAccountId, 'x:Directory/set', {
-        update: legacyUpdates,
-      });
-      const notUpdated = asRecord(normalized.notUpdated);
-      if (Object.keys(notUpdated).length > 0) {
-        throw new Error(`Stalwart legacy OIDC normalization failed: ${JSON.stringify(notUpdated)}`);
-      }
-    }
-
-    const updated = await this.#call(session.apiUrl, adminAccountId, 'x:Domain/set', {
-      update: { [domainId]: { directoryId } },
-    });
-    const notUpdated = asRecord(updated.notUpdated);
-    if (Object.keys(notUpdated).length > 0) {
-      throw new Error(`Stalwart domain OIDC binding failed: ${JSON.stringify(notUpdated)}`);
-    }
-    await this.#ensureDefaultDirectory(session.apiUrl, adminAccountId, directoryId);
-    await this.#reloadSettings(session.apiUrl, adminAccountId);
-    await this.#invalidateCaches(session.apiUrl, adminAccountId);
-  }
-
-  async #ensureDefaultDirectory(
-    apiUrl: string,
-    accountId: string,
-    directoryId: string,
-  ): Promise<void> {
-    const current = await this.#call(apiUrl, accountId, 'x:Authentication/get', {});
-    const list = Array.isArray(current.list) ? current.list : [];
-    const userRoleId = await this.#findUserRole(apiUrl, accountId);
-    const authentication = {
-      directoryId,
-      defaultUserRoleIds: { [userRoleId]: true },
-    };
-    const response = await this.#call(apiUrl, accountId, 'x:Authentication/set',
-      list.length > 0
-        ? { update: { singleton: authentication } }
-        : { create: { singleton: authentication } },
-    );
-    const failed = {
-      ...asRecord(response.notCreated),
-      ...asRecord(response.notUpdated),
-    };
-    if (Object.keys(failed).length > 0) {
-      throw new Error(`Stalwart default OIDC binding failed: ${JSON.stringify(failed)}`);
-    }
-  }
-
-  async #findUserRole(apiUrl: string, accountId: string): Promise<string> {
-    const query = await this.#call(apiUrl, accountId, 'x:Role/query', {});
-    const ids = stringIds(query.ids);
-    const response = await this.#call(apiUrl, accountId, 'x:Role/get', { ids });
-    const roles = Array.isArray(response.list) ? response.list.filter(isRecord) : [];
-    const userRole = roles.find((role) => role.description === 'User');
-    return requiredString(userRole?.id, 'Stalwart User role id');
-  }
-
-  async ensureMailbox(address: string, displayName: string): Promise<ProvisionedMailbox> {
-    const [localPart, domain] = splitAddress(address);
-    const session = await this.#session();
-    const adminAccountId = primaryAccountId(session);
-    const domainId = await this.#findDomain(session.apiUrl, adminAccountId, domain);
-    if (!domainId) {
-      throw new Error(
-        `Stalwart domain ${domain} is not configured; bootstrap or create it before provisioning agents`,
-      );
-    }
-
-    const existingAccountId = await this.#findAccount(
-      session.apiUrl,
-      adminAccountId,
-      localPart,
-      domainId,
-    );
-    if (existingAccountId) {
-      return { accountId: existingAccountId, address, created: false };
-    }
-
-    const response = await this.#call(session.apiUrl, adminAccountId, 'x:Account/set', {
-      create: {
-        mailbox: {
-          '@type': 'User',
-          name: localPart,
-          domainId,
-          credentials: {},
-          encryptionAtRest: { '@type': 'Disabled' },
-          permissions: { '@type': 'Inherit' },
-          roles: { '@type': 'User' },
-          locale: 'en_US',
-          description: displayName,
-        },
-      },
-    });
-    const notCreated = asRecord(response.notCreated);
-    if (Object.keys(notCreated).length > 0) {
-      throw new Error(`Stalwart account creation failed: ${JSON.stringify(notCreated)}`);
-    }
-    const created = asRecord(asRecord(response.created).mailbox);
-    const accountId = requiredString(created.id, 'created account id');
-    await this.#invalidateCaches(session.apiUrl, adminAccountId);
-    return { accountId, address, created: true };
   }
 
   async ensureCastMailbox(input: CastMailboxEnsureInput): Promise<ProvisionedCastMailbox> {
@@ -610,13 +503,16 @@ export class StalwartClient {
       input.agentId,
       input.workspaceId,
     );
+    return this.#retireMailbox(castTenantName(input.workspaceId), address, `Retired Cast agent ${input.agentId}`);
+  }
 
+  async #retireMailbox(tenantName: string, address: string, description: string): Promise<RetiredCastMailbox> {
     const session = await this.#session();
     const adminAccountId = primaryAccountId(session);
     const tenantId = await this.#findTenant(
       session.apiUrl,
       adminAccountId,
-      castTenantName(input.workspaceId),
+      tenantName,
     );
     if (!tenantId) return { address, retired: false };
 
@@ -640,7 +536,7 @@ export class StalwartClient {
       update: {
         [accountId]: {
           aliases,
-          description: `Retired Cast agent ${input.agentId}`,
+          description,
           quotas: {
             maxDiskQuota: 1,
             maxEmails: 0,
@@ -657,10 +553,118 @@ export class StalwartClient {
     return { accountId, address, retired: true };
   }
 
+  /**
+   * Organization-owned agent mailbox for any product. The permanent address is
+   * `mbx-<mailbox>@org-<organization>.<platform mail domain>` and never moves;
+   * aliases may use the organization's platform domain or a customer agent
+   * domain the organization owns here and that `aliasDomainActive` admits.
+   * Unlike the Cast path, this never creates a customer domain.
+   */
+  async ensureOrganizationMailbox(
+    input: OrganizationMailboxEnsureInput,
+    aliasDomainActive: (domain: string) => Promise<boolean>,
+  ): Promise<ProvisionedMailbox & { aliases: string[]; tenantId: string; created: boolean }> {
+    const address = organizationMailboxAddress(input.mailboxId, input.owner, this.#config.mailDomain);
+    const [localPart, platformDomain] = splitAddress(address);
+    const aliases = normalizeWorkspaceAliases(input.aliases, address);
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const tenant = await this.#ensureNamedTenant(
+      session.apiUrl,
+      admin,
+      organizationTenantName(input.owner),
+      `Visca organization ${input.owner.organizationId} in tenant ${input.owner.tenantId}`,
+    );
+    const platform = await this.#ensureCastDomain(
+      session.apiUrl,
+      admin,
+      platformDomain,
+      tenant.id,
+      input.owner.organizationId,
+      `Visca organization ${input.owner.organizationId} in tenant ${input.owner.tenantId}`,
+    );
+    const aliasDomains = new Map<string, string>([[platformDomain, platform.id]]);
+    for (const alias of aliases) {
+      const aliasDomain = splitAddress(alias)[1];
+      if (aliasDomains.has(aliasDomain)) continue;
+      const domainId = await this.#findDomain(session.apiUrl, admin, aliasDomain);
+      const owned = domainId
+        ? asRecord(await this.#registryObject(session.apiUrl, admin, 'Domain', domainId))
+        : undefined;
+      if (
+        !domainId || !owned ||
+        optionalId(owned.memberTenantId) !== tenant.id ||
+        owned.isEnabled === false ||
+        !(await aliasDomainActive(aliasDomain))
+      ) {
+        throw new MailboxAliasRefusedError(`Alias domain ${aliasDomain} is not an active mail domain of this organization`);
+      }
+      aliasDomains.set(aliasDomain, domainId);
+    }
+    const mailbox = await this.#ensureCastAccount(
+      session.apiUrl,
+      admin,
+      localPart,
+      platform.id,
+      tenant.id,
+      input.displayName,
+      aliases,
+      address,
+      aliasDomains,
+    );
+    await this.#invalidateCaches(session.apiUrl, admin);
+    return {
+      accountId: mailbox.id,
+      address,
+      aliases,
+      created: mailbox.created,
+      tenantId: tenant.id,
+    };
+  }
+
+  async retireOrganizationMailbox(input: { owner: Owner; mailboxId: string }): Promise<RetiredCastMailbox> {
+    const address = organizationMailboxAddress(input.mailboxId, input.owner, this.#config.mailDomain);
+    return this.#retireMailbox(
+      organizationTenantName(input.owner),
+      address,
+      `Retired organization mailbox ${input.mailboxId}`,
+    );
+  }
+
+  async sendOrganizationMailbox(
+    input: MailboxSendContent & { owner: Owner; mailboxId: string },
+  ): Promise<SentCastMailboxMessage> {
+    const { owner, mailboxId, ...content } = input;
+    return this.#sendFromMailbox({
+      tenantName: organizationTenantName(owner),
+      canonicalAddress: organizationMailboxAddress(mailboxId, owner, this.#config.mailDomain),
+      owner: 'Organization',
+      mailbox: 'organization mailbox',
+    }, content);
+  }
+
   async sendCastMailbox(input: CastMailboxSendInput): Promise<SentCastMailboxMessage> {
     const canonicalAddress = input.permanentAddress
       ? validatedPermanentAddress(input.permanentAddress, input.agentId, input.workspaceId)
       : permanentMailboxAddress(input.agentId, input.workspaceId, this.#config.mailDomain);
+    return this.#sendFromMailbox({
+      tenantName: castTenantName(input.workspaceId),
+      canonicalAddress,
+      owner: 'Cast workspace',
+      mailbox: 'Cast agent',
+    }, input);
+  }
+
+  /**
+   * Shared send path for every mailbox owner. The sender must be an enabled
+   * address of this exact account, in this exact tenant; external recipients
+   * pass the relay policy below before anything is uploaded or queued.
+   */
+  async #sendFromMailbox(
+    scope: { tenantName: string; canonicalAddress: string; owner: string; mailbox: string },
+    input: MailboxSendContent,
+  ): Promise<SentCastMailboxMessage> {
+    const { canonicalAddress } = scope;
     const from = input.from.address.toLowerCase();
     const domain = splitAddress(canonicalAddress)[1];
     const session = await this.#session();
@@ -668,15 +672,15 @@ export class StalwartClient {
     const tenantId = await this.#findTenant(
       session.apiUrl,
       adminAccountId,
-      castTenantName(input.workspaceId),
+      scope.tenantName,
     );
-    if (!tenantId) throw new Error('Cast workspace mailbox tenant is not provisioned');
+    if (!tenantId) throw new Error(`${scope.owner} mailbox tenant is not provisioned`);
     const domainId = await this.#findDomain(session.apiUrl, adminAccountId, domain);
-    if (!domainId) throw new Error('Cast workspace mail domain is not provisioned');
+    if (!domainId) throw new Error(`${scope.owner} mail domain is not provisioned`);
     await this.#assertObjectTenant(session.apiUrl, adminAccountId, 'Domain', domainId, tenantId);
     const [localPart] = splitAddress(canonicalAddress);
     const accountId = await this.#findAccount(session.apiUrl, adminAccountId, localPart, domainId);
-    if (!accountId) throw new Error('Cast agent mailbox is not provisioned');
+    if (!accountId) throw new Error(`${scope.mailbox} mailbox is not provisioned`);
     const account = await this.#registryObject(
       session.apiUrl,
       adminAccountId,
@@ -700,17 +704,61 @@ export class StalwartClient {
     }
     const allowedSenders = accountAddresses(account, canonicalAddress, domain, aliasDomains);
     if (!allowedSenders.has(from)) {
-      throw new Error(`Sender ${input.from.address} is not an enabled alias of this Cast agent`);
+      throw new Error(`Sender ${input.from.address} is not an enabled alias of this ${scope.mailbox}`);
     }
 
-    // Reject every external envelope recipient before uploading or queueing mail.
-    if (!this.#config.mailPublicDeliveryConfigured) {
-      const recipientDomains = new Set(
-        [...input.to, ...input.cc, ...input.bcc].map((address) => splitAddress(address.toLowerCase())[1]),
-      );
-      for (const recipientDomain of recipientDomains) {
-        if (!await this.#findDomain(session.apiUrl, adminAccountId, recipientDomain)) {
-          throw new ExternalMailDisabledError();
+    // Decide every external envelope recipient before uploading or queueing mail.
+    // A recipient is external when its domain is not registered in this mail server.
+    const recipients = [
+      ...new Set([...input.to, ...input.cc, ...input.bcc].map((email) => email.toLowerCase())),
+    ];
+    const localDomains = new Map<string, boolean>();
+    const externalRecipients: string[] = [];
+    for (const recipient of recipients) {
+      const recipientDomain = splitAddress(recipient)[1];
+      let local = localDomains.get(recipientDomain);
+      if (local === undefined) {
+        local = Boolean(await this.#findDomain(session.apiUrl, adminAccountId, recipientDomain));
+        localDomains.set(recipientDomain, local);
+      }
+      if (local) continue;
+      if (!this.#config.mailPublicDeliveryConfigured) throw new ExternalMailDisabledError();
+      externalRecipients.push(recipient);
+    }
+    if (externalRecipients.length > 0) {
+      // Only platform addresses are relayed. A workspace's own domain is not a
+      // sending domain at the relay, which would accept the message and bounce it.
+      const senderDomain = splitAddress(from)[1];
+      const platformDomain = this.#config.mailDomain;
+      const platformSender = senderDomain === platformDomain || senderDomain.endsWith(`.${platformDomain}`);
+      // A customer agent domain is a sending domain only once it is active at
+      // the domain service and verified by the sending provider, and only for
+      // the tenant that owns it.
+      if (
+        !platformSender &&
+        !(await this.#customerSenderCheck?.(senderDomain, scope.tenantName, tenantId))
+      ) {
+        throw new ExternalMailRefusedError(
+          'external_sender_not_allowed',
+          `External email can only be sent from a ${platformDomain} address or an active agent domain of this organization.`,
+        );
+      }
+      if (recipients.length > MAX_EXTERNAL_MESSAGE_RECIPIENTS) {
+        throw new ExternalMailRefusedError(
+          'external_recipient_limit_exceeded',
+          `A message with external recipients can have at most ${MAX_EXTERNAL_MESSAGE_RECIPIENTS} recipients.`,
+        );
+      }
+      if (this.#config.externalRecipientPolicy !== 'open') {
+        const allowlist = this.#config.externalRecipientAllowlist;
+        const refused = externalRecipients.filter((recipient) =>
+          !allowlist.addresses.has(recipient) && !allowlist.domains.has(splitAddress(recipient)[1]));
+        if (refused.length > 0) {
+          throw new ExternalMailRefusedError(
+            'external_recipient_not_allowed',
+            'An external recipient is not on the allowed list.',
+            refused,
+          );
         }
       }
     }
@@ -751,9 +799,6 @@ export class StalwartClient {
     );
     assertNoSetFailures(imported, 'Stalwart email import');
     const emailId = createdObjectId(imported, 'outbound', 'imported email id');
-    const recipients = [
-      ...new Set([...input.to, ...input.cc, ...input.bcc].map((email) => email.toLowerCase())),
-    ];
     const submitted = await this.#standardCall(
       session.apiUrl,
       adminAccountId,
@@ -779,6 +824,7 @@ export class StalwartClient {
       emailId,
       submissionId: createdObjectId(submitted, 'outbound', 'email submission id'),
       messageId: rawMessage.messageId,
+      externalRecipientCount: externalRecipients.length,
     };
   }
 
@@ -1266,7 +1312,15 @@ export class StalwartClient {
     accountId: string,
     workspaceId: string,
   ): Promise<{ id: string; created: boolean }> {
-    const name = castTenantName(workspaceId);
+    return this.#ensureNamedTenant(apiUrl, accountId, castTenantName(workspaceId));
+  }
+
+  async #ensureNamedTenant(
+    apiUrl: string,
+    accountId: string,
+    name: string,
+    description?: string,
+  ): Promise<{ id: string; created: boolean }> {
     const existingId = await this.#findTenant(apiUrl, accountId, name);
     if (existingId) return { id: existingId, created: false };
 
@@ -1274,6 +1328,7 @@ export class StalwartClient {
       create: {
         workspace: {
           name,
+          ...(description ? { description } : {}),
           roles: { '@type': 'Default' },
           permissions: { '@type': 'Inherit' },
           quotas: {},
@@ -1298,6 +1353,7 @@ export class StalwartClient {
     domain: string,
     tenantId: string,
     workspaceId: string,
+    description = `Cast workspace ${workspaceId}`,
   ): Promise<{ id: string; created: boolean }> {
     const existingId = await this.#findDomain(apiUrl, accountId, domain);
     if (existingId) {
@@ -1310,7 +1366,7 @@ export class StalwartClient {
         workspace: {
           name: domain,
           isEnabled: true,
-          description: `Cast workspace ${workspaceId}`,
+          description,
           memberTenantId: tenantId,
           certificateManagement: { '@type': 'Manual' },
           dkimManagement: { '@type': 'Manual' },
@@ -1416,45 +1472,56 @@ export class StalwartClient {
   }
 
   async #findTenant(apiUrl: string, accountId: string, name: string): Promise<string | undefined> {
-    // This registry version does not support Tenant/name filters. Inventory a
-    // bounded admin-visible set, fetch names, and match exactly client-side.
-    const query = await this.#call(apiUrl, accountId, 'x:Tenant/query', {
-      calculateTotal: true,
-      limit: 100,
-    });
-    const ids = stringIds(query.ids);
-    const total = query.total;
-    if (!Number.isSafeInteger(total) || (total as number) < 0) {
-      throw new Error('Stalwart tenant inventory did not include a valid total');
+    // This registry version does not support Tenant/name filters. Inventory the
+    // admin-visible tenants page by page, fetch names, and match exactly
+    // client-side. Every page must be internally consistent.
+    const pageSize = 500;
+    const matches: string[] = [];
+    let seen = 0;
+    for (let position = 0; position < 200_000; position += pageSize) {
+      const query = await this.#call(apiUrl, accountId, 'x:Tenant/query', {
+        calculateTotal: true,
+        position,
+        limit: pageSize,
+      });
+      const ids = stringIds(query.ids);
+      const total = query.total;
+      if (!Number.isSafeInteger(total) || (total as number) < 0) {
+        throw new Error('Stalwart tenant inventory did not include a valid total');
+      }
+      if (ids.length < pageSize && seen + ids.length !== total) {
+        throw new Error('Stalwart tenant inventory is inconsistent with its total');
+      }
+      if (ids.length > 0) {
+        const response = await this.#call(apiUrl, accountId, 'x:Tenant/get', {
+          ids,
+          properties: ['name'],
+        });
+        const notFound = stringIds(response.notFound);
+        const tenants = (Array.isArray(response.list) ? response.list : []).filter(isRecord);
+        const returnedIds = tenants
+          .map((tenant) => tenant.id)
+          .filter((id): id is string => typeof id === 'string');
+        const expectedIds = new Set(ids);
+        if (
+          notFound.length > 0 ||
+          returnedIds.length !== ids.length ||
+          new Set(returnedIds).size !== ids.length ||
+          returnedIds.some((id) => !expectedIds.has(id))
+        ) {
+          throw new Error('Stalwart tenant inventory changed during lookup');
+        }
+        matches.push(...tenants
+          .filter((tenant) => tenant.name === name)
+          .map((tenant) => tenant.id)
+          .filter((id): id is string => typeof id === 'string'));
+      }
+      seen += ids.length;
+      if (ids.length < pageSize || seen >= (total as number)) {
+        return onlyId(matches, `tenant ${name}`);
+      }
     }
-    if (total !== ids.length) {
-      throw new Error('Stalwart tenant inventory exceeded the safety bound');
-    }
-    if (ids.length === 0) return undefined;
-
-    const response = await this.#call(apiUrl, accountId, 'x:Tenant/get', {
-      ids,
-      properties: ['name'],
-    });
-    const notFound = stringIds(response.notFound);
-    const tenants = (Array.isArray(response.list) ? response.list : []).filter(isRecord);
-    const returnedIds = tenants
-      .map((tenant) => tenant.id)
-      .filter((id): id is string => typeof id === 'string');
-    const expectedIds = new Set(ids);
-    if (
-      notFound.length > 0 ||
-      returnedIds.length !== ids.length ||
-      new Set(returnedIds).size !== ids.length ||
-      returnedIds.some((id) => !expectedIds.has(id))
-    ) {
-      throw new Error('Stalwart tenant inventory changed during lookup');
-    }
-    const matches = tenants
-      .filter((tenant) => tenant.name === name)
-      .map((tenant) => tenant.id)
-      .filter((id): id is string => typeof id === 'string');
-    return onlyId(matches, `tenant ${name}`);
+    throw new Error('Stalwart tenant inventory exceeded the safety bound');
   }
 
   async #registryObject(
@@ -1558,21 +1625,6 @@ export class StalwartClient {
       throw new Error('Stalwart returned an invalid JMAP session');
     }
     return body as JmapSession;
-  }
-
-  async #hasBearerAccess(token: string): Promise<boolean> {
-    try {
-      const response = await this.#fetch(
-        `${this.#config.stalwartBaseUrl}/.well-known/jmap`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(10_000),
-        },
-      );
-      return response.ok;
-    } catch {
-      return false;
-    }
   }
 
   async #call(
@@ -1905,7 +1957,7 @@ function accountAddresses(
 }
 
 function buildRfc5322Message(
-  input: CastMailboxSendInput,
+  input: MailboxSendContent,
   senderDomain: string,
 ): { bytes: Uint8Array; messageId: string } {
   const messageId = input.messageId || `<${randomUUID()}@${senderDomain}>`;
@@ -1929,7 +1981,7 @@ function buildRfc5322Message(
   };
 }
 
-function mimeBody(input: CastMailboxSendInput): string {
+function mimeBody(input: MailboxSendContent): string {
   const content = messageContentPart(input);
   if (input.attachments.length === 0) return content;
 
@@ -1954,7 +2006,7 @@ function mimeBody(input: CastMailboxSendInput): string {
   return parts.join('\r\n');
 }
 
-function messageContentPart(input: CastMailboxSendInput): string {
+function messageContentPart(input: MailboxSendContent): string {
   if (input.text !== undefined && input.html !== undefined) {
     const boundary = `cast-alt-${randomUUID()}`;
     return [

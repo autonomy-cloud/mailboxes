@@ -13,28 +13,39 @@ import {
   isValidCastServiceToken,
 } from './cast-mailbox-api.js';
 import { loadConfig } from './config.js';
-import { OpenAgentTokenVerifier } from './openagent-token-verifier.js';
+import { createStalwartCustomerDomains } from './customer-domains/index.js';
+import { customerDomainRoutes, parseBearerToken } from './customer-domains/routes.js';
 import { initializeStalwart } from './startup.js';
-import { ExternalMailDisabledError, StalwartClient } from './stalwart-client.js';
+import { ExternalMailRefusedError, StalwartClient } from './stalwart-client.js';
 import { telemetryAccountId } from './telemetry.js';
 
 const config = loadConfig();
-const verifier = config.identityIssuer && config.identityJwksUrl
-  ? new OpenAgentTokenVerifier(config)
-  : undefined;
 const stalwart = new StalwartClient(config);
+const customerDomains = createStalwartCustomerDomains(
+  config.customerDomains,
+  stalwart,
+  config.stalwartMailHost,
+);
+const customerRoutes = customerDomainRoutes({ customerDomains, mailboxes: stalwart });
 
 const server = createServer(async (request, response) => {
   try {
     await route(request, response);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown error';
-    const externalMailDisabled = error instanceof ExternalMailDisabledError;
-    const status = externalMailDisabled ? 403 : error instanceof ClientRequestError ? error.status : 500;
-    console.error(JSON.stringify({ level: status >= 500 ? 'error' : 'warn', message, path: request.url }));
+    const refusal = error instanceof ExternalMailRefusedError ? error : undefined;
+    const status = refusal ? 403 : error instanceof ClientRequestError ? error.status : 500;
+    // A refusal logs its code and how many recipients it named, never the addresses.
+    console.error(JSON.stringify({
+      level: status >= 500 ? 'error' : 'warn',
+      message,
+      path: request.url,
+      ...(refusal ? { code: refusal.code, refusedRecipientCount: refusal.recipients.length } : {}),
+    }));
     json(response, status, {
-      error: externalMailDisabled ? 'external_delivery_disabled' : status >= 500 ? 'internal_error' : 'invalid_request',
+      error: refusal ? refusal.code : status >= 500 ? 'internal_error' : 'invalid_request',
       message: status >= 500 ? 'Mailbox operation failed' : message,
+      ...(refusal && refusal.recipients.length > 0 ? { recipients: refusal.recipients } : {}),
     });
   }
 });
@@ -71,10 +82,16 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
         outboundDelivery: ready && serviceProvisioningConfigured &&
           backendCapabilities.outboundDelivery,
         calendarSync: ready && serviceProvisioningConfigured && backendCapabilities.calendarSync,
+        customerDomainRecords: ready &&
+          Boolean(config.customerDomains.domainUsesToken || config.customerDomains.domainUsesJwt) &&
+          backendCapabilities.mailboxProvisioning,
+        systemMail: config.customerDomains.provider.kind !== 'disabled' &&
+          config.customerDomains.productServiceTokens.size > 0,
       },
     });
     return;
   }
+  if (await customerRoutes(request, response, url)) return;
   if (request.method === 'POST' && url.pathname === '/v1/cast/mailboxes/ensure') {
     if (!authorizeCastRequest(request, response)) return;
     const input = await parseBody(request, castMailboxEnsureSchema);
@@ -152,6 +169,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       emailId: sent.emailId,
       submissionId: sent.submissionId,
       messageId: sent.messageId,
+      externalRecipientCount: sent.externalRecipientCount,
     }));
     json(response, 202, sent);
     return;
@@ -238,56 +256,6 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     json(response, 200, { externalId });
     return;
   }
-  if (request.method === 'POST' && url.pathname === '/v1/mailboxes/ensure') {
-    if (!verifier) {
-      json(response, 503, {
-        error: 'service_not_configured',
-        message: 'Legacy identity-backed mailbox provisioning is not configured',
-      });
-      return;
-    }
-    const token = bearerToken(request);
-    if (!token) {
-      json(response, 401, { error: 'invalid_token', message: 'Bearer token required' });
-      return;
-    }
-
-    let identity;
-    try {
-      identity = await verifier.verify(token);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Invalid token';
-      json(response, 401, { error: 'invalid_token', message });
-      return;
-    }
-
-    const mailbox = await stalwart.ensureMailbox(identity.agentEmail, identity.agentName);
-    await stalwart.ensureBearerAccess(token);
-    console.info(JSON.stringify({
-      level: 'info',
-      event: 'mailbox.ensure',
-      agentId: identity.agentId,
-      address: identity.agentEmail,
-      created: mailbox.created,
-      tokenId: identity.tokenId,
-    }));
-    json(response, mailbox.created ? 201 : 200, {
-      ...mailbox,
-      jmapSessionUrl: `${config.stalwartPublicUrl}/.well-known/jmap`,
-      smtpSubmission: {
-        host: config.stalwartMailHost,
-        port: config.stalwartSmtpSubmissionPort,
-        tls: 'implicit',
-      },
-      imap: {
-        host: config.stalwartMailHost,
-        port: config.stalwartImapPort,
-        tls: 'implicit',
-      },
-    });
-    return;
-  }
-
   json(response, 404, { error: 'not_found' });
 }
 
@@ -397,8 +365,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function bearerToken(request: IncomingMessage): string | undefined {
   const authorization = request.headers.authorization;
-  const match = authorization?.match(/^Bearer\s+(.+)$/iu);
-  return match?.[1];
+  return parseBearerToken(authorization);
 }
 
 function json(response: ServerResponse, status: number, body: unknown): void {
@@ -410,17 +377,12 @@ function json(response: ServerResponse, status: number, body: unknown): void {
   response.end(JSON.stringify(body));
 }
 
-if (
-  config.stalwartAutoBootstrap ||
-  config.stalwartConfigureOpenAgentOidc ||
-  config.stalwartConfigureCastMail
-) {
+if (config.stalwartAutoBootstrap || config.stalwartConfigureCastMail) {
   const startup = await initializeStalwart({
     bootstrapIfNeeded: () => config.stalwartAutoBootstrap
       ? stalwart.bootstrapIfNeeded()
       : Promise.resolve(false),
-    ensureOpenAgentOidc: async () => {
-      if (config.stalwartConfigureOpenAgentOidc) await stalwart.ensureOpenAgentOidc();
+    ensureConfiguration: async () => {
       if (config.stalwartConfigureCastMail) await stalwart.ensureCastMailConfiguration();
     },
   }, {
@@ -442,14 +404,6 @@ if (
       domain: config.mailDomain,
     }));
   }
-  if (config.stalwartConfigureOpenAgentOidc) {
-    console.info(JSON.stringify({
-      level: 'info',
-      event: 'stalwart.oidc_configured',
-      issuer: config.identityIssuer,
-      audience: config.mailAudience,
-    }));
-  }
   if (config.stalwartConfigureCastMail) {
     console.info(JSON.stringify({
       level: 'info',
@@ -460,16 +414,10 @@ if (
   }
 }
 
-if (config.bootstrapOnly) {
-  console.info(JSON.stringify({ level: 'info', event: 'bootstrap.completed' }));
-  process.exit(0);
-}
-
 server.listen(config.port, '0.0.0.0', () => {
   console.info(JSON.stringify({
     level: 'info',
     event: 'gateway.started',
     port: config.port,
-    legacyIdentityConfigured: Boolean(verifier),
   }));
 });

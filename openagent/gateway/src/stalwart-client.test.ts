@@ -1,19 +1,24 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { GatewayConfig } from './config.js';
-import { StalwartClient } from './stalwart-client.js';
+import { parseExternalRecipientAllowlist } from './config.js';
+import {
+  ExternalMailRefusedError,
+  InvalidMailboxOwnerError,
+  MailboxAliasRefusedError,
+  organizationMailboxAddress,
+  StalwartClient,
+} from './stalwart-client.js';
 
 const config: GatewayConfig = {
   port: 6402,
-  identityIssuer: 'https://id.openagent.md/oidc',
-  identityJwksUrl: 'https://id.openagent.md/oidc/jwks',
-  mailAudience: 'https://mail.openagent.md',
   mailDomain: 'agents.openagent.md',
   legacyAgentMailDomains: [],
   castDkimSelector: 'cast1',
   mailPublicDeliveryConfigured: false,
+  externalRecipientPolicy: 'allowlist',
+  externalRecipientAllowlist: { addresses: new Set(), domains: new Set() },
   mailTelemetryWebhookConfigured: false,
-  requiredScopes: ['mail:read'],
   stalwartBaseUrl: 'http://stalwart:8080',
   stalwartPublicUrl: 'https://inbox.openagent.md',
   stalwartMailHost: 'mail.openagent.md',
@@ -24,11 +29,20 @@ const config: GatewayConfig = {
   stalwartServerHostname: 'mail.openagent.md',
   stalwartRequestTlsCertificate: false,
   stalwartAutoBootstrap: false,
-  stalwartConfigureOpenAgentOidc: false,
   stalwartConfigureCastMail: false,
-  bootstrapOnly: false,
   castAgentMailWebhookUrl: 'http://cast:3000/webhooks/messaging/agent-mail',
   castMailboxWebhookSecret: 'a-long-cast-mailbox-webhook-secret',
+  customerDomains: {
+    productServiceTokens: new Map(),
+    domainEventsWebhookSecrets: [],
+    dkimSelectorPrefix: 'visca',
+    mailFromLabel: 'bounce',
+    platformDomains: ['agents.visca.ai', 'visca.ai'],
+    provider: { kind: 'disabled' },
+    platformFromAddress: 'noreply@send.visca.ai',
+    platformFromName: 'Visca',
+    systemMailLocalPart: 'noreply',
+  },
 };
 
 const session = {
@@ -72,29 +86,6 @@ function requestBody(fetchMock: ReturnType<typeof vi.fn>, callIndex: number) {
     methodCalls: Array<[string, Record<string, unknown>, string]>;
   };
 }
-
-describe('StalwartClient.ensureBearerAccess', () => {
-  it('accepts an agent token that Stalwart already authorizes', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
-    const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
-
-    await expect(client.ensureBearerAccess('agent-token')).resolves.toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledOnce();
-  });
-
-  it('reloads OIDC settings and caches after a transient rejection', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(null, { status: 401 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify(session)))
-      .mockResolvedValueOnce(methodResponse())
-      .mockResolvedValueOnce(methodResponse())
-      .mockResolvedValueOnce(new Response(null, { status: 200 }));
-    const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
-
-    await expect(client.ensureBearerAccess('agent-token')).resolves.toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledTimes(5);
-  });
-});
 
 describe('StalwartClient Cast-native provisioning', () => {
   const input = {
@@ -285,7 +276,8 @@ describe('StalwartClient Cast-native provisioning', () => {
       expect.objectContaining({
         accountId: 'admin',
         calculateTotal: true,
-        limit: 100,
+        position: 0,
+        limit: 500,
       }),
       'openagent',
     ]);
@@ -331,7 +323,7 @@ describe('StalwartClient Cast-native provisioning', () => {
     ]);
   });
 
-  it('fails closed when the tenant inventory exceeds its lookup bound', async () => {
+  it('fails closed when the tenant inventory disagrees with its total', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify(session)))
       .mockResolvedValueOnce(registryResponse('x:Tenant/query', {
@@ -341,7 +333,7 @@ describe('StalwartClient Cast-native provisioning', () => {
     const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
 
     await expect(client.ensureCastMailbox(input)).rejects.toThrow(
-      'tenant inventory exceeded the safety bound',
+      'tenant inventory is inconsistent with its total',
     );
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -606,7 +598,236 @@ describe('StalwartClient Cast-native provisioning', () => {
       subject: 'Blocked external delivery', text: 'Must never upload or enqueue',
       messageId: '<disabled@wsp-a1b2c3d4.agents.openagent.md>',
       references: [], attachments: [],
-    })).rejects.toThrow('External email sending is disabled');
+    })).rejects.toMatchObject({
+      code: 'external_delivery_disabled',
+      message: expect.stringContaining('External email sending is disabled'),
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+  });
+
+  // Everything a send reads before it decides on external recipients.
+  const sendPreamble = (aliases: Record<string, unknown> = {
+    '0': { enabled: true, name: 'sales', domainId: 'domain-1' },
+  }) => vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify(session)))
+    .mockResolvedValueOnce(registryResponse('x:Tenant/query', { ids: ['tenant-1'] }))
+    .mockResolvedValueOnce(registryResponse('x:Tenant/get', {
+      list: [{ id: 'tenant-1', name: 'cast-workspace:a1b2-c3d4' }],
+    }))
+    .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-1'] }))
+    .mockResolvedValueOnce(registryResponse('x:Domain/get', {
+      list: [{ id: 'domain-1', memberTenantId: 'tenant-1' }],
+    }))
+    .mockResolvedValueOnce(registryResponse('x:Account/query', { ids: ['account-1'] }))
+    .mockResolvedValueOnce(registryResponse('x:Account/get', {
+      list: [{ id: 'account-1', memberTenantId: 'tenant-1', aliases }],
+    }));
+  const externalSend = (overrides: Record<string, unknown> = {}) => ({
+    workspaceId: input.workspaceId, agentId: input.agentId,
+    from: { address: 'sales@wsp-a1b2c3d4.agents.openagent.md' },
+    to: ['buyer@example.com'], cc: [], bcc: [],
+    subject: 'Refused external delivery', text: 'Must never upload or enqueue',
+    messageId: '<refused@wsp-a1b2c3d4.agents.openagent.md>',
+    references: [], attachments: [],
+    ...overrides,
+  });
+  const deliveryOn = (allowlist = '') => ({
+    ...config,
+    mailPublicDeliveryConfigured: true,
+    externalRecipientAllowlist: parseExternalRecipientAllowlist(allowlist),
+  });
+
+  it('admits no external recipient by default once delivery is on', async () => {
+    const fetchMock = sendPreamble()
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
+    const client = new StalwartClient(deliveryOn(), fetchMock as unknown as typeof fetch);
+
+    const refusal = await client.sendCastMailbox(externalSend()).catch((error: unknown) => error);
+
+    expect(refusal).toBeInstanceOf(ExternalMailRefusedError);
+    expect(refusal).toMatchObject({
+      code: 'external_recipient_not_allowed',
+      recipients: ['buyer@example.com'],
+    });
+    // Nothing after the recipient lookup: no identity read, upload, import or submission.
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+  });
+
+  it('refuses the whole message when one external recipient is off the allowed list', async () => {
+    const fetchMock = sendPreamble()
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
+    const client = new StalwartClient(
+      deliveryOn('Buyer@Example.com @partner.example'),
+      fetchMock as unknown as typeof fetch,
+    );
+
+    await expect(client.sendCastMailbox(externalSend({
+      to: ['BUYER@example.com', 'other@example.com'],
+      cc: ['anyone@partner.example'],
+      bcc: ['someone@sub.partner.example'],
+    }))).rejects.toMatchObject({
+      code: 'external_recipient_not_allowed',
+      recipients: ['other@example.com', 'someone@sub.partner.example'],
+    });
+    // example.com, partner.example and sub.partner.example are each looked up once.
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+  });
+
+  it('sends to allowed external recipients and counts them', async () => {
+    const fetchMock = sendPreamble()
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-9'] }))
+      .mockResolvedValueOnce(registryResponse('Identity/get', {
+        list: [{ id: 'identity-1', email: 'sales@wsp-a1b2c3d4.agents.openagent.md' }],
+      }))
+      .mockResolvedValueOnce(registryResponse('Mailbox/query', { ids: ['drafts-1'] }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ blobId: 'blob-1' })))
+      .mockResolvedValueOnce(registryResponse('Email/import', {
+        created: { outbound: { id: 'email-1' } },
+      }))
+      .mockResolvedValueOnce(registryResponse('EmailSubmission/set', {
+        created: { outbound: { id: 'submission-1' } },
+      }));
+    const client = new StalwartClient(
+      deliveryOn('buyer@example.com'),
+      fetchMock as unknown as typeof fetch,
+    );
+
+    await expect(client.sendCastMailbox(externalSend({
+      cc: ['support@wsp-ffff0000.agents.openagent.md'],
+    }))).resolves.toMatchObject({ submissionId: 'submission-1', externalRecipientCount: 1 });
+  });
+
+  it('refuses an external send from a workspace-owned sender domain', async () => {
+    const fetchMock = sendPreamble({
+      '0': { enabled: true, name: 'sales', domainId: 'domain-1' },
+      '1': { enabled: true, name: 'sales', domainId: 'domain-2' },
+    })
+      .mockResolvedValueOnce(registryResponse('x:Domain/get', {
+        list: [{ id: 'domain-2', memberTenantId: 'tenant-1', name: 'agents.customer.example' }],
+      }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
+    const client = new StalwartClient(
+      { ...deliveryOn(), externalRecipientPolicy: 'open' },
+      fetchMock as unknown as typeof fetch,
+    );
+
+    await expect(client.sendCastMailbox(externalSend({
+      from: { address: 'sales@agents.customer.example' },
+    }))).rejects.toMatchObject({ code: 'external_sender_not_allowed', recipients: [] });
+    expect(fetchMock).toHaveBeenCalledTimes(9);
+  });
+
+  it('admits a customer agent sender domain only through the customer sender check', async () => {
+    const customerDomainSend = () => sendPreamble({
+      '0': { enabled: true, name: 'sales', domainId: 'domain-1' },
+      '1': { enabled: true, name: 'sales', domainId: 'domain-2' },
+    })
+      .mockResolvedValueOnce(registryResponse('x:Domain/get', {
+        list: [{ id: 'domain-2', memberTenantId: 'tenant-1', name: 'agents.customer.example' }],
+      }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
+    const checks: unknown[][] = [];
+
+    const refusedMock = customerDomainSend();
+    const refusing = new StalwartClient(
+      { ...deliveryOn(), externalRecipientPolicy: 'open' },
+      refusedMock as unknown as typeof fetch,
+    );
+    refusing.setCustomerSenderCheck(async (...args) => {
+      checks.push(args);
+      return false;
+    });
+    await expect(refusing.sendCastMailbox(externalSend({
+      from: { address: 'sales@agents.customer.example' },
+    }))).rejects.toMatchObject({ code: 'external_sender_not_allowed' });
+    // The check is told which tenant owns the sending account, so it can
+    // never admit a domain for a tenant other than its owner.
+    expect(checks).toEqual([['agents.customer.example', 'cast-workspace:a1b2-c3d4', 'tenant-1']]);
+    expect(refusedMock).toHaveBeenCalledTimes(9);
+
+    const admittedMock = customerDomainSend()
+      .mockResolvedValueOnce(registryResponse('Identity/get', {
+        list: [{ id: 'identity-1', email: 'sales@agents.customer.example' }],
+      }))
+      .mockResolvedValueOnce(registryResponse('Mailbox/query', { ids: ['drafts-1'] }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ blobId: 'blob-1' })))
+      .mockResolvedValueOnce(registryResponse('Email/import', { created: { outbound: { id: 'email-1' } } }))
+      .mockResolvedValueOnce(registryResponse('EmailSubmission/set', {
+        created: { outbound: { id: 'submission-1' } },
+      }));
+    const admitting = new StalwartClient(
+      { ...deliveryOn(), externalRecipientPolicy: 'open' },
+      admittedMock as unknown as typeof fetch,
+    );
+    admitting.setCustomerSenderCheck(async () => true);
+    await expect(admitting.sendCastMailbox(externalSend({
+      from: { address: 'sales@agents.customer.example' },
+    }))).resolves.toMatchObject({ submissionId: 'submission-1', externalRecipientCount: 1 });
+  });
+
+  it('never lets an organization mailbox alias a domain owned by another tenant', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(session)))
+      .mockResolvedValueOnce(registryResponse('x:Tenant/query', { ids: ['tenant-1', 'tenant-2'] }))
+      .mockResolvedValueOnce(registryResponse('x:Tenant/get', {
+        list: [{ id: 'tenant-1', name: 'visca-org:default:orgacme' }, { id: 'tenant-2', name: 'visca-org:default:orgother' }],
+      }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-p'] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/get', {
+        list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme-default.agents.openagent.md' }],
+      }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-x'] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/get', {
+        list: [{ id: 'domain-x', memberTenantId: 'tenant-2', name: 'agents.other.example' }],
+      }));
+    const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
+    const active: string[] = [];
+    await expect(client.ensureOrganizationMailbox({
+      owner: { tenantId: 'default', organizationId: 'orgacme' },
+      mailboxId: 'sales-1',
+      displayName: 'Sales',
+      aliases: ['sales@agents.other.example'],
+    }, async (domain) => {
+      active.push(domain);
+      return true;
+    })).rejects.toBeInstanceOf(MailboxAliasRefusedError);
+    // Ownership is checked before activity, and nothing is written.
+    expect(active).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+    expect(fetchMock.mock.calls.every((call) => !String(call[1]?.body).includes('x:Account/set'))).toBe(true);
+  });
+
+  it('never creates a customer alias domain for an organization mailbox', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(session)))
+      .mockResolvedValueOnce(registryResponse('x:Tenant/query', { ids: ['tenant-1'] }))
+      .mockResolvedValueOnce(registryResponse('x:Tenant/get', { list: [{ id: 'tenant-1', name: 'visca-org:default:orgacme' }] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-p'] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/get', {
+        list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme-default.agents.openagent.md' }],
+      }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
+    const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
+    await expect(client.ensureOrganizationMailbox({
+      owner: { tenantId: 'default', organizationId: 'orgacme' }, mailboxId: 'sales-1', displayName: 'Sales', aliases: ['sales@agents.unclaimed.example'],
+    }, async () => true)).rejects.toBeInstanceOf(MailboxAliasRefusedError);
+    expect(fetchMock.mock.calls.every((call) => !String(call[1]?.body).includes('x:Domain/set'))).toBe(true);
+  });
+
+  it('refuses more recipients than the relay accepts on an external message', async () => {
+    const fetchMock = sendPreamble()
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
+    const client = new StalwartClient(
+      { ...deliveryOn(), externalRecipientPolicy: 'open' },
+      fetchMock as unknown as typeof fetch,
+    );
+
+    await expect(client.sendCastMailbox(externalSend({
+      to: Array.from({ length: 51 }, (_, index) => `buyer${index}@example.com`),
+    }))).rejects.toMatchObject({ code: 'external_recipient_limit_exceeded' });
     expect(fetchMock).toHaveBeenCalledTimes(8);
   });
 
@@ -631,6 +852,7 @@ describe('StalwartClient Cast-native provisioning', () => {
           },
         }],
       }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }))
       .mockResolvedValueOnce(registryResponse('Identity/get', {
         list: [{ id: 'identity-1', email: 'sales@wsp-a1b2c3d4.agents.openagent.md' }],
       }))
@@ -642,7 +864,7 @@ describe('StalwartClient Cast-native provisioning', () => {
       .mockResolvedValueOnce(registryResponse('EmailSubmission/set', {
         created: { outbound: { id: 'submission-1' } },
       }));
-    const client = new StalwartClient({ ...config, mailPublicDeliveryConfigured: true }, fetchMock as unknown as typeof fetch);
+    const client = new StalwartClient({ ...config, mailPublicDeliveryConfigured: true, externalRecipientPolicy: 'open' }, fetchMock as unknown as typeof fetch);
 
     await expect(client.sendCastMailbox({
       workspaceId: input.workspaceId,
@@ -665,12 +887,13 @@ describe('StalwartClient Cast-native provisioning', () => {
       emailId: 'email-1',
       submissionId: 'submission-1',
       messageId: expect.stringMatching(/^<.+@wsp-a1b2c3d4\.agents\.openagent\.md>$/u),
+      externalRecipientCount: 2,
     });
 
-    expect(fetchMock.mock.calls[9]?.[0]).toBe(
+    expect(fetchMock.mock.calls[10]?.[0]).toBe(
       'http://stalwart:8080/jmap/upload/account-1',
     );
-    const upload = fetchMock.mock.calls[9]?.[1] as RequestInit;
+    const upload = fetchMock.mock.calls[10]?.[1] as RequestInit;
     expect(upload.headers).toEqual(expect.objectContaining({
       'Content-Type': 'message/rfc5322',
     }));
@@ -680,7 +903,7 @@ describe('StalwartClient Cast-native provisioning', () => {
     expect(raw).not.toContain('Bcc:');
     expect(raw).toContain("filename*=UTF-8''note.txt");
 
-    expect(requestBody(fetchMock, 10).methodCalls[0]).toEqual([
+    expect(requestBody(fetchMock, 11).methodCalls[0]).toEqual([
       'Email/import',
       expect.objectContaining({
         accountId: 'account-1',
@@ -694,7 +917,7 @@ describe('StalwartClient Cast-native provisioning', () => {
       }),
       'openagent',
     ]);
-    expect(requestBody(fetchMock, 11).methodCalls[0]).toEqual([
+    expect(requestBody(fetchMock, 12).methodCalls[0]).toEqual([
       'EmailSubmission/set',
       expect.objectContaining({
         accountId: 'account-1',
@@ -959,5 +1182,25 @@ describe('StalwartClient Cast-native provisioning', () => {
       emailId: 'email-1',
     })).resolves.toBe('ignored');
     expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('organization mailbox addresses (contract v1.5)', () => {
+  it('give the same organization id in two tenants different addresses', () => {
+    const defaultOwner = organizationMailboxAddress('m1', { tenantId: 'default', organizationId: 'acme' }, 'agents.visca.ai');
+    const enterprise = organizationMailboxAddress('m1', { tenantId: 'ent1', organizationId: 'acme' }, 'agents.visca.ai');
+    expect(defaultOwner).toBe('mbx-m1@org-acme-default.agents.visca.ai');
+    expect(enterprise).toBe('mbx-m1@org-acme-ent1.agents.visca.ai');
+  });
+
+  it('refuse ids that would not map one-to-one onto a DNS label', () => {
+    for (const owner of [
+      { tenantId: 'default', organizationId: 'org_acme' },
+      { tenantId: 'de-fault', organizationId: 'acme' },
+      { tenantId: 'default', organizationId: 'Acme' },
+      { tenantId: 'default', organizationId: 'a'.repeat(60) },
+    ]) {
+      expect(() => organizationMailboxAddress('m1', owner, 'agents.visca.ai')).toThrow(InvalidMailboxOwnerError);
+    }
   });
 });
