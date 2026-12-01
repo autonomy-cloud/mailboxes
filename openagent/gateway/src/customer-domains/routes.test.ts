@@ -173,3 +173,24 @@ describe('system mail and domain event routes', () => {
     expect(mailboxCalls).toHaveLength(1);
   });
 });
+
+describe('parseBearerToken', () => {
+  it('parses the scheme case-insensitively and trims', async () => {
+    const { parseBearerToken } = await import('./routes.js');
+    expect(parseBearerToken('Bearer abc')).toBe('abc');
+    expect(parseBearerToken('bearer   abc  ')).toBe('abc');
+    expect(parseBearerToken('BEARER\tabc')).toBe('abc');
+    expect(parseBearerToken('Bearerabc')).toBeUndefined();
+    expect(parseBearerToken('Basic abc')).toBeUndefined();
+    expect(parseBearerToken('Bearer    ')).toBeUndefined();
+    expect(parseBearerToken(undefined)).toBeUndefined();
+  });
+
+  it('handles a long padded header in linear time', async () => {
+    const { parseBearerToken } = await import('./routes.js');
+    const started = performance.now();
+    expect(parseBearerToken(`bearer ${' '.repeat(1_000_000)}x`)).toBe('x');
+    expect(parseBearerToken(`bearer ${' '.repeat(1_000_000)}`)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+});

@@ -37,7 +37,8 @@ describe('DomainUseService.provision', () => {
     ]));
     expect(records.some((record) => record.type === 'MX' && record.name === 'send.acme.com')).toBe(false);
     // Nothing touches the apex.
-    expect(records.every((record) => record.name.endsWith('send.acme.com'))).toBe(true);
+    expect(records.every((record) =>
+      record.name === 'send.acme.com' || record.name.endsWith('.send.acme.com'))).toBe(true);
 
     // The published key verifies signatures made with the key the mail server and provider hold.
     const stored = [...store.signatures.values()][0];

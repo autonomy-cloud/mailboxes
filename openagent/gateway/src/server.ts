@@ -14,7 +14,7 @@ import {
 } from './cast-mailbox-api.js';
 import { loadConfig } from './config.js';
 import { createStalwartCustomerDomains } from './customer-domains/index.js';
-import { customerDomainRoutes } from './customer-domains/routes.js';
+import { customerDomainRoutes, parseBearerToken } from './customer-domains/routes.js';
 import { initializeStalwart } from './startup.js';
 import { ExternalMailRefusedError, StalwartClient } from './stalwart-client.js';
 import { telemetryAccountId } from './telemetry.js';
@@ -365,8 +365,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function bearerToken(request: IncomingMessage): string | undefined {
   const authorization = request.headers.authorization;
-  const match = authorization?.match(/^Bearer\s+(.+)$/iu);
-  return match?.[1];
+  return parseBearerToken(authorization);
 }
 
 function json(response: ServerResponse, status: number, body: unknown): void {

@@ -229,7 +229,16 @@ function constantTimeEqual(supplied: string | undefined, expected: string): bool
 }
 
 function bearerToken(request: IncomingMessage): string | undefined {
-  return request.headers.authorization?.match(/^Bearer\s+(.+)$/iu)?.[1];
+  return parseBearerToken(request.headers.authorization);
+}
+
+/** `Bearer <token>`, case-insensitive scheme; parsed in linear time without a regex. */
+export function parseBearerToken(header: string | undefined): string | undefined {
+  if (!header || header.length < 8 || header.slice(0, 6).toLowerCase() !== 'bearer') return undefined;
+  const separator = header.charAt(6);
+  if (separator !== ' ' && separator !== '\t') return undefined;
+  const token = header.slice(7).trim();
+  return token.length > 0 ? token : undefined;
 }
 
 async function readJson(request: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
