@@ -130,8 +130,9 @@ active and verified by SES; every other external-mail rule is unchanged.
 Agreed values with the domain service: `DOMAIN_USES_JWT_AUDIENCE` =
 `https://mail.visca.ai/internal` (Stage `https://mail.stage.visca.ai/internal`),
 equal to its `DOMAINS_MAIL_RESOURCE`; scope `mail:domain-uses`. `DOMAIN_SERVICE_URL`
-= `http://domains.lrai-domains.svc:8080/v1` (Stage namespace `lrai-domains-stage`),
-`DOMAIN_SERVICE_RESOURCE` = `https://api.visca.ai`. Its webhook endpoint for mail is
+= `http://domains.lrai-domains.svc:8080/v1` with `DOMAIN_SERVICE_RESOURCE` =
+`https://api.visca.ai` on Release; on Stage `http://domains.lrai-domains-stage.svc:8080/v1`
+with `https://api.stage.visca.ai` (Stage accepts only Stage-resource tokens). Its webhook endpoint for mail is
 `{mail}/v1/domain-events`, purposes `agent_mail` and `system_mail`, secret
 `DOMAIN_EVENTS_WEBHOOK_SECRET`. The domain service's Domain Connect templates carry
 this exact TXT/MX record set.
