@@ -40,7 +40,8 @@ const environmentSchema = z.object({
   DOMAIN_USES_JWT_SCOPE: z.string().regex(/^[^\s]+$/u).default('mail:domain-uses'),
   DOMAIN_USES_JWT_CLIENT_ID: z.string().min(1).optional(),
   // Signed domain-service events (contract "Events"); optional cache invalidation.
-  DOMAIN_EVENTS_WEBHOOK_SECRET: z.string().min(32).optional(),
+  // One secret, or several separated by commas/spaces during a rotation; each at least 32 characters.
+  DOMAIN_EVENTS_WEBHOOK_SECRET: z.string().optional(),
   // Products calling system mail and organization mailboxes: `town=<token> cast=<token>`.
   PRODUCT_SERVICE_TOKENS: z.string().default(''),
   MAIL_DKIM_SELECTOR_PREFIX: z.string().trim().regex(/^[a-z][a-z0-9-]{0,20}$/u).default('visca'),
@@ -76,7 +77,8 @@ export type CustomerDomainsConfig = {
     scope: string;
     clientId?: string;
   };
-  domainEventsWebhookSecret?: string;
+  /** Every currently accepted event signing secret (rotation: add the new one first). */
+  domainEventsWebhookSecrets: readonly string[];
   productServiceTokens: ReadonlyMap<string, 'town' | 'cast' | 'mail'>;
   dkimSelectorPrefix: string;
   mailFromLabel: string;
@@ -244,9 +246,7 @@ function customerDomainsConfig(
           },
         }
       : {}),
-    ...(parsed.DOMAIN_EVENTS_WEBHOOK_SECRET
-      ? { domainEventsWebhookSecret: parsed.DOMAIN_EVENTS_WEBHOOK_SECRET }
-      : {}),
+    domainEventsWebhookSecrets: parseWebhookSecrets(parsed.DOMAIN_EVENTS_WEBHOOK_SECRET ?? ''),
     productServiceTokens: parseProductServiceTokens(parsed.PRODUCT_SERVICE_TOKENS),
     dkimSelectorPrefix: parsed.MAIL_DKIM_SELECTOR_PREFIX,
     mailFromLabel: parsed.MAIL_FROM_LABEL,
@@ -269,6 +269,14 @@ function customerDomainsConfig(
         }
       : {}),
   };
+}
+
+export function parseWebhookSecrets(value: string): string[] {
+  const secrets = [...new Set(value.split(/[ ,]+/u).filter(Boolean))];
+  if (secrets.some((secret) => secret.length < 32)) {
+    throw new Error('DOMAIN_EVENTS_WEBHOOK_SECRET entries must be at least 32 characters');
+  }
+  return secrets;
 }
 
 /** `town=<token> cast=<token>`; each token at least 32 characters and distinct. */

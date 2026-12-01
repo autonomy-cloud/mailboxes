@@ -30,8 +30,17 @@ export type DomainServiceSettings = {
   scope: string;
 };
 
-const POSITIVE_TTL_MS = 60_000;
-const NEGATIVE_TTL_MS = 30_000;
+// Honour the answer's Cache-Control max-age, capped: 60 s for an answer, 30 s for a 404.
+const POSITIVE_TTL_CAP_MS = 60_000;
+const NEGATIVE_TTL_CAP_MS = 30_000;
+
+export function cacheLifetimeMs(cacheControl: string | null, capMs: number): number {
+  const match = cacheControl?.match(/(?:^|[\s,])max-age=(\d{1,10})(?:$|[\s,])/iu);
+  if (!match || /(?:^|[\s,])(?:no-store|no-cache)(?:$|[\s,])/iu.test(cacheControl ?? '')) {
+    return match ? 0 : capMs;
+  }
+  return Math.min(Number(match[1]) * 1_000, capMs);
+}
 
 /** `GET /hostnames/{hostname}` with a client-credentials service token (scope `domains:resolve`). */
 export class DomainServiceClient implements HostnameResolver {
@@ -76,7 +85,10 @@ export class DomainServiceClient implements HostnameResolver {
     }
     this.#cache.set(hostname, {
       value,
-      expiresAt: this.#now() + (value ? POSITIVE_TTL_MS : NEGATIVE_TTL_MS),
+      expiresAt: this.#now() + cacheLifetimeMs(
+        response.headers.get('cache-control'),
+        value ? POSITIVE_TTL_CAP_MS : NEGATIVE_TTL_CAP_MS,
+      ),
     });
     return value;
   }
@@ -163,7 +175,7 @@ const SIGNATURE_TOLERANCE_SECONDS = 300;
 export function verifyDomainEventSignature(
   header: string | undefined,
   rawBody: Buffer,
-  secret: string,
+  secrets: string | readonly string[],
   nowSeconds = Math.floor(Date.now() / 1_000),
 ): boolean {
   if (!header) return false;
@@ -176,13 +188,13 @@ export function verifyDomainEventSignature(
   }
   if (!timestamp || !/^[0-9]{1,12}$/u.test(timestamp) || signatures.length === 0) return false;
   if (Math.abs(nowSeconds - Number(timestamp)) > SIGNATURE_TOLERANCE_SECONDS) return false;
-  const expected = createHmac('sha256', secret)
-    .update(`${timestamp}.`)
-    .update(rawBody)
-    .digest();
+  // Any accepted secret, so a rotation can add the new secret here first.
+  const expected = (typeof secrets === 'string' ? [secrets] : secrets).map((secret) =>
+    createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest());
   return signatures.some((signature) => {
     if (!/^[0-9a-f]{64}$/iu.test(signature)) return false;
-    return timingSafeEqual(Buffer.from(signature, 'hex'), expected);
+    const supplied = Buffer.from(signature, 'hex');
+    return expected.some((digest) => timingSafeEqual(supplied, digest));
   });
 }
 

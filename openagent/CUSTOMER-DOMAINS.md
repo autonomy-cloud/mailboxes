@@ -132,7 +132,7 @@ active and verified by SES; every other external-mail rule is unchanged.
 |---|---|---|
 | `DOMAIN_USES_JWT_ISSUER`, `DOMAIN_USES_JWT_AUDIENCE` (+ `_JWKS_URL` default `<issuer>/jwks`, `_SCOPE` default `mail:domain-uses`, `_CLIENT_ID` to pin the caller) | unset | domain service tokens (ES256/ES384/RS256) |
 | `DOMAIN_USES_TOKEN` | unset | shared bearer alternative; with neither set the records provider answers 503 |
-| `DOMAIN_EVENTS_WEBHOOK_SECRET` | unset (503) | contract event signing secret |
+| `DOMAIN_EVENTS_WEBHOOK_SECRET` | unset (503) | contract event signing secret(s), comma-separated; any one verifies, so a rotation adds the new secret here first |
 | `PRODUCT_SERVICE_TOKENS` | empty (503) | `town=<token> cast=<token>`, each ≥ 32 chars |
 | `SYSTEM_MAIL_PROVIDER` | `disabled` | `ses` needs `SES_REGION`, `SES_ACCOUNT_ID`, `SES_CONFIGURATION_SET` |
 | `SES_TENANT_PREFIX` | `visca-org-` | SES tenant per organization |

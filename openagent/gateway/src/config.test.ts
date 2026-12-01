@@ -152,3 +152,14 @@ describe('customer domain configuration', () => {
       .toThrow('PLATFORM_DOMAINS');
   });
 });
+
+describe('domain event secrets', () => {
+  it('accepts a rotation list and refuses short entries', () => {
+    const current = 'c'.repeat(32);
+    const next = 'n'.repeat(32);
+    expect(loadConfig({ ...castNativeEnvironment, DOMAIN_EVENTS_WEBHOOK_SECRET: `${next},${current}` })
+      .customerDomains.domainEventsWebhookSecrets).toEqual([next, current]);
+    expect(loadConfig(castNativeEnvironment).customerDomains.domainEventsWebhookSecrets).toEqual([]);
+    expect(() => loadConfig({ ...castNativeEnvironment, DOMAIN_EVENTS_WEBHOOK_SECRET: `${current},short` })).toThrow();
+  });
+});

@@ -9,6 +9,7 @@ async function setup() {
   const domains = createCustomerDomains({
     config: {
       productServiceTokens: new Map(),
+      domainEventsWebhookSecrets: [],
       dkimSelectorPrefix: 'visca',
       mailFromLabel: 'bounce',
       platformDomains: ['agents.visca.ai', 'visca.ai'],

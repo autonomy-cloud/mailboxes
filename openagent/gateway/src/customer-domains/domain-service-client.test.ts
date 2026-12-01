@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 
-import { DomainServiceClient, verifyDomainEventSignature } from './domain-service-client.js';
+import { cacheLifetimeMs, DomainServiceClient, verifyDomainEventSignature } from './domain-service-client.js';
 
 const secret = 'a-domain-events-secret-of-32-characters!';
 
@@ -77,5 +77,46 @@ describe('DomainServiceClient', () => {
       clientSecret: 'secret-secret-secret', scope: 'domains:resolve',
     }, fetchMock as unknown as typeof fetch);
     await expect(client.resolve('send.acme.com')).rejects.toThrow('invalid hostname resolution');
+  });
+});
+
+describe('event secret rotation', () => {
+  it('accepts a signature from any configured secret and none from others', () => {
+    const body = '{"id":"evt_2"}';
+    const next = 'n'.repeat(40);
+    expect(verifyDomainEventSignature(sign(body, 1_000), Buffer.from(body), [next, secret], 1_000)).toBe(true);
+    expect(verifyDomainEventSignature(sign(body, 1_000, next), Buffer.from(body), [next, secret], 1_000)).toBe(true);
+    expect(verifyDomainEventSignature(sign(body, 1_000, 'o'.repeat(40)), Buffer.from(body), [next, secret], 1_000))
+      .toBe(false);
+    expect(verifyDomainEventSignature(sign(body, 1_000), Buffer.from(body), [], 1_000)).toBe(false);
+  });
+});
+
+describe('resolve cache lifetime', () => {
+  it('honours max-age capped per answer kind', () => {
+    expect(cacheLifetimeMs('public, max-age=10', 30_000)).toBe(10_000);
+    expect(cacheLifetimeMs('max-age=600', 30_000)).toBe(30_000);
+    expect(cacheLifetimeMs('public, max-age=60', 60_000)).toBe(60_000);
+    expect(cacheLifetimeMs(null, 30_000)).toBe(30_000);
+    expect(cacheLifetimeMs('no-store, max-age=10', 30_000)).toBe(0);
+    expect(cacheLifetimeMs('s-maxage=5', 30_000)).toBe(30_000);
+  });
+
+  it('re-asks about an unknown hostname after the 404 max-age', async () => {
+    let now = 0;
+    const fetchMock = vi.fn(async (url: string | URL) => String(url).endsWith('/token')
+      ? new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }))
+      : new Response('{}', { status: 404, headers: { 'Cache-Control': 'max-age=10' } }));
+    const client = new DomainServiceClient({
+      baseUrl: 'https://api.visca.ai/v1', tokenUrl: 'https://id.visca.ai/token', clientId: 'c',
+      clientSecret: 'secret-secret-secret', scope: 'domains:resolve',
+    }, fetchMock as unknown as typeof fetch, () => now);
+    await client.resolve('send.new.com');
+    now += 9_000;
+    await client.resolve('send.new.com');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    now += 2_000;
+    await client.resolve('send.new.com');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

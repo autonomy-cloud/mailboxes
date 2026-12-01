@@ -15,7 +15,7 @@ const eventsSecret = 'e'.repeat(40);
 
 const config: CustomerDomainsConfig = {
   domainUsesToken: domainToken,
-  domainEventsWebhookSecret: eventsSecret,
+  domainEventsWebhookSecrets: ['r'.repeat(40), eventsSecret],
   productServiceTokens: new Map([[townToken, 'town'], [castToken, 'cast']]),
   dkimSelectorPrefix: 'visca',
   mailFromLabel: 'bounce',

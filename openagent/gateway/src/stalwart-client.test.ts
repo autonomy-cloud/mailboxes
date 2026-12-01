@@ -34,6 +34,7 @@ const config: GatewayConfig = {
   castMailboxWebhookSecret: 'a-long-cast-mailbox-webhook-secret',
   customerDomains: {
     productServiceTokens: new Map(),
+    domainEventsWebhookSecrets: [],
     dkimSelectorPrefix: 'visca',
     mailFromLabel: 'bounce',
     platformDomains: ['agents.visca.ai', 'visca.ai'],

@@ -97,7 +97,7 @@ export function customerDomainRoutes(input: {
 
     // Signed domain-service events: drop cached readiness for the hostname.
     if (url.pathname === '/v1/domain-events' && request.method === 'POST') {
-      if (!config.domainEventsWebhookSecret) {
+      if (config.domainEventsWebhookSecrets.length === 0) {
         json(response, 503, { error: 'service_not_configured', message: 'Domain events are not configured' });
         return true;
       }
@@ -106,7 +106,7 @@ export function customerDomainRoutes(input: {
       if (!verifyDomainEventSignature(
         typeof signature === 'string' ? signature : undefined,
         raw,
-        config.domainEventsWebhookSecret,
+        config.domainEventsWebhookSecrets,
       )) {
         json(response, 401, { error: 'invalid_signature' });
         return true;
