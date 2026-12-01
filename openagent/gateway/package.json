@@ -12,6 +12,7 @@
     "test:cast-domains": "node scripts/cast-domain-e2e.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-sesv2": "3.1171.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {

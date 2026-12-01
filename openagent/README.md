@@ -165,3 +165,11 @@ acceptance runner rejects non-local endpoints and host ports outside 7xxx,
 sends only between synthetic mailboxes, tests old-primary preservation, alias
 provisioning, rename, tenant isolation, sender spoofing, custom-domain key
 setup and persisted delivery, and retires both mailboxes afterwards.
+
+## Customer domains
+
+Records provider for the domain service (`/internal/domain-uses`), system mail
+from `send.<customer-domain>` (`/v1/system-mail/send`), and organization-owned
+agent mailboxes on `agents.<customer-domain>` (`/v1/organization-mailboxes/*`).
+Design, sending-path decision, records, isolation and configuration:
+[CUSTOMER-DOMAINS.md](CUSTOMER-DOMAINS.md).

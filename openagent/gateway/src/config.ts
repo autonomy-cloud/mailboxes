@@ -30,7 +30,72 @@ const environmentSchema = z.object({
   STALWART_REQUEST_TLS_CERTIFICATE: z.enum(['true', 'false']).default('false'),
   STALWART_AUTO_BOOTSTRAP: z.enum(['true', 'false']).default('false'),
   STALWART_CONFIGURE_CAST_MAIL: z.enum(['true', 'false']).default('false'),
+
+  // Customer domains: records provider called by the domain service.
+  DOMAIN_USES_TOKEN: z.string().min(32).optional(),
+  // Or Visca Identity client-credentials tokens from the domain service.
+  DOMAIN_USES_JWT_ISSUER: url.optional(),
+  DOMAIN_USES_JWT_JWKS_URL: url.optional(),
+  DOMAIN_USES_JWT_AUDIENCE: z.string().min(1).optional(),
+  DOMAIN_USES_JWT_SCOPE: z.string().regex(/^[^\s]+$/u).default('mail:domain-uses'),
+  DOMAIN_USES_JWT_CLIENT_ID: z.string().min(1).optional(),
+  // Signed domain-service events (contract "Events"); optional cache invalidation.
+  DOMAIN_EVENTS_WEBHOOK_SECRET: z.string().min(32).optional(),
+  // Products calling system mail and organization mailboxes: `town=<token> cast=<token>`.
+  PRODUCT_SERVICE_TOKENS: z.string().default(''),
+  MAIL_DKIM_SELECTOR_PREFIX: z.string().trim().regex(/^[a-z][a-z0-9-]{0,20}$/u).default('visca'),
+  MAIL_FROM_LABEL: z.string().trim().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u).default('bounce'),
+  MAIL_DMARC_REPORT_ADDRESS: z.string().trim().regex(/^[^\s@;,]+@[a-z0-9.-]+$/iu).optional(),
+  // Domains served by the platform; never accepted as customer mail domains.
+  PLATFORM_DOMAINS: z.string().default('visca.ai'),
+
+  // Sending provider for system mail and customer agent domains.
+  SYSTEM_MAIL_PROVIDER: z.enum(['disabled', 'ses']).default('disabled'),
+  SES_REGION: z.string().trim().regex(/^[a-z]{2}(?:-[a-z]+)+-\d$/u).optional(),
+  SES_ACCOUNT_ID: z.string().trim().regex(/^\d{12}$/u).optional(),
+  SES_CONFIGURATION_SET: z.string().trim().regex(/^[A-Za-z0-9_-]{1,64}$/u).optional(),
+  SES_TENANT_PREFIX: z.string().trim().regex(/^[A-Za-z0-9_-]{0,20}$/u).default('visca-org-'),
+  SYSTEM_MAIL_PLATFORM_FROM: z.string().trim().regex(/^[a-z0-9._+-]+@[a-z0-9.-]+$/u).default('noreply@send.visca.ai'),
+  SYSTEM_MAIL_PLATFORM_FROM_NAME: z.string().trim().min(1).max(64).default('Visca'),
+  SYSTEM_MAIL_LOCAL_PART: z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u).default('noreply'),
+
+  // Domain service hostname resolution (client credentials, scope domains:resolve).
+  DOMAIN_SERVICE_URL: url.optional(),
+  DOMAIN_SERVICE_TOKEN_URL: url.optional(),
+  DOMAIN_SERVICE_CLIENT_ID: z.string().min(1).optional(),
+  DOMAIN_SERVICE_CLIENT_SECRET: z.string().min(16).optional(),
+  DOMAIN_SERVICE_RESOURCE: z.string().min(1).optional(),
 });
+
+export type CustomerDomainsConfig = {
+  domainUsesToken?: string;
+  domainUsesJwt?: {
+    issuer: string;
+    jwksUrl: string;
+    audience: string;
+    scope: string;
+    clientId?: string;
+  };
+  domainEventsWebhookSecret?: string;
+  productServiceTokens: ReadonlyMap<string, 'town' | 'cast' | 'mail'>;
+  dkimSelectorPrefix: string;
+  mailFromLabel: string;
+  dmarcReportAddress?: string;
+  platformDomains: readonly string[];
+  provider:
+    | { kind: 'disabled' }
+    | { kind: 'ses'; region: string; accountId: string; configurationSetName: string; tenantPrefix: string };
+  platformFromAddress: string;
+  platformFromName: string;
+  systemMailLocalPart: string;
+  domainService?: {
+    baseUrl: string;
+    tokenUrl: string;
+    clientId: string;
+    clientSecret: string;
+    resource?: string;
+  };
+};
 
 export type ExternalRecipientAllowlist = {
   addresses: ReadonlySet<string>;
@@ -61,10 +126,23 @@ export type GatewayConfig = {
   stalwartRequestTlsCertificate: boolean;
   stalwartAutoBootstrap: boolean;
   stalwartConfigureCastMail: boolean;
+  customerDomains: CustomerDomainsConfig;
 };
 
+// Customer-domain settings are optional; an empty value means unset.
+const OPTIONAL_CUSTOMER_DOMAIN_KEYS = new Set([
+  'DOMAIN_USES_TOKEN', 'DOMAIN_USES_JWT_ISSUER', 'DOMAIN_USES_JWT_JWKS_URL', 'DOMAIN_USES_JWT_AUDIENCE',
+  'DOMAIN_USES_JWT_CLIENT_ID', 'DOMAIN_EVENTS_WEBHOOK_SECRET', 'MAIL_DMARC_REPORT_ADDRESS',
+  'SES_REGION', 'SES_ACCOUNT_ID', 'SES_CONFIGURATION_SET', 'DOMAIN_SERVICE_URL',
+  'DOMAIN_SERVICE_TOKEN_URL', 'DOMAIN_SERVICE_CLIENT_ID', 'DOMAIN_SERVICE_CLIENT_SECRET',
+  'DOMAIN_SERVICE_RESOURCE',
+]);
+
 export function loadConfig(environment: NodeJS.ProcessEnv = process.env): GatewayConfig {
-  const parsed = environmentSchema.parse(environment);
+  const parsed = environmentSchema.parse(Object.fromEntries(
+    Object.entries(environment).filter(([key, value]) =>
+      !(OPTIONAL_CUSTOMER_DOMAIN_KEYS.has(key) && value?.trim() === '')),
+  ));
   const mailDomain = validMailDomain(parsed.OPENAGENT_MAIL_DOMAIN, 'OPENAGENT_MAIL_DOMAIN');
   const legacyAgentMailDomains = [...new Set(
     parsed.LEGACY_AGENT_MAIL_DOMAINS.split(/[ ,]+/u)
@@ -107,7 +185,107 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
     stalwartRequestTlsCertificate: parsed.STALWART_REQUEST_TLS_CERTIFICATE === 'true',
     stalwartAutoBootstrap: parsed.STALWART_AUTO_BOOTSTRAP === 'true',
     stalwartConfigureCastMail: parsed.STALWART_CONFIGURE_CAST_MAIL === 'true',
+    customerDomains: customerDomainsConfig(parsed, mailDomain),
   };
+}
+
+function customerDomainsConfig(
+  parsed: z.infer<typeof environmentSchema>,
+  mailDomain: string,
+): CustomerDomainsConfig {
+  const platformDomains = [...new Set([
+    mailDomain,
+    ...parsed.PLATFORM_DOMAINS.split(/[ ,]+/u).filter(Boolean)
+      .map((domain) => validMailDomain(domain, 'PLATFORM_DOMAINS')),
+  ])];
+  const platformFromDomain = parsed.SYSTEM_MAIL_PLATFORM_FROM.split('@')[1] ?? '';
+  if (!platformDomains.some((domain) => platformFromDomain === domain || platformFromDomain.endsWith(`.${domain}`))) {
+    throw new Error('SYSTEM_MAIL_PLATFORM_FROM must be under one of PLATFORM_DOMAINS');
+  }
+
+  let provider: CustomerDomainsConfig['provider'] = { kind: 'disabled' };
+  if (parsed.SYSTEM_MAIL_PROVIDER === 'ses') {
+    if (!parsed.SES_REGION || !parsed.SES_ACCOUNT_ID || !parsed.SES_CONFIGURATION_SET) {
+      throw new Error('SYSTEM_MAIL_PROVIDER=ses requires SES_REGION, SES_ACCOUNT_ID and SES_CONFIGURATION_SET');
+    }
+    provider = {
+      kind: 'ses',
+      region: parsed.SES_REGION,
+      accountId: parsed.SES_ACCOUNT_ID,
+      configurationSetName: parsed.SES_CONFIGURATION_SET,
+      tenantPrefix: parsed.SES_TENANT_PREFIX,
+    };
+  }
+
+  const domainServiceValues = [
+    parsed.DOMAIN_SERVICE_URL,
+    parsed.DOMAIN_SERVICE_TOKEN_URL,
+    parsed.DOMAIN_SERVICE_CLIENT_ID,
+    parsed.DOMAIN_SERVICE_CLIENT_SECRET,
+  ];
+  if (domainServiceValues.some(Boolean) && !domainServiceValues.every(Boolean)) {
+    throw new Error('DOMAIN_SERVICE_URL, DOMAIN_SERVICE_TOKEN_URL, DOMAIN_SERVICE_CLIENT_ID and DOMAIN_SERVICE_CLIENT_SECRET are set together');
+  }
+
+  if (Boolean(parsed.DOMAIN_USES_JWT_ISSUER) !== Boolean(parsed.DOMAIN_USES_JWT_AUDIENCE)) {
+    throw new Error('DOMAIN_USES_JWT_ISSUER and DOMAIN_USES_JWT_AUDIENCE are set together');
+  }
+
+  return {
+    ...(parsed.DOMAIN_USES_TOKEN ? { domainUsesToken: parsed.DOMAIN_USES_TOKEN } : {}),
+    ...(parsed.DOMAIN_USES_JWT_ISSUER && parsed.DOMAIN_USES_JWT_AUDIENCE
+      ? {
+          domainUsesJwt: {
+            issuer: parsed.DOMAIN_USES_JWT_ISSUER,
+            jwksUrl: parsed.DOMAIN_USES_JWT_JWKS_URL ?? `${parsed.DOMAIN_USES_JWT_ISSUER}/jwks`,
+            audience: parsed.DOMAIN_USES_JWT_AUDIENCE,
+            scope: parsed.DOMAIN_USES_JWT_SCOPE,
+            ...(parsed.DOMAIN_USES_JWT_CLIENT_ID ? { clientId: parsed.DOMAIN_USES_JWT_CLIENT_ID } : {}),
+          },
+        }
+      : {}),
+    ...(parsed.DOMAIN_EVENTS_WEBHOOK_SECRET
+      ? { domainEventsWebhookSecret: parsed.DOMAIN_EVENTS_WEBHOOK_SECRET }
+      : {}),
+    productServiceTokens: parseProductServiceTokens(parsed.PRODUCT_SERVICE_TOKENS),
+    dkimSelectorPrefix: parsed.MAIL_DKIM_SELECTOR_PREFIX,
+    mailFromLabel: parsed.MAIL_FROM_LABEL,
+    ...(parsed.MAIL_DMARC_REPORT_ADDRESS ? { dmarcReportAddress: parsed.MAIL_DMARC_REPORT_ADDRESS.toLowerCase() } : {}),
+    platformDomains,
+    provider,
+    platformFromAddress: parsed.SYSTEM_MAIL_PLATFORM_FROM,
+    platformFromName: parsed.SYSTEM_MAIL_PLATFORM_FROM_NAME,
+    systemMailLocalPart: parsed.SYSTEM_MAIL_LOCAL_PART,
+    ...(parsed.DOMAIN_SERVICE_URL && parsed.DOMAIN_SERVICE_TOKEN_URL &&
+      parsed.DOMAIN_SERVICE_CLIENT_ID && parsed.DOMAIN_SERVICE_CLIENT_SECRET
+      ? {
+          domainService: {
+            baseUrl: parsed.DOMAIN_SERVICE_URL,
+            tokenUrl: parsed.DOMAIN_SERVICE_TOKEN_URL,
+            clientId: parsed.DOMAIN_SERVICE_CLIENT_ID,
+            clientSecret: parsed.DOMAIN_SERVICE_CLIENT_SECRET,
+            ...(parsed.DOMAIN_SERVICE_RESOURCE ? { resource: parsed.DOMAIN_SERVICE_RESOURCE } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/** `town=<token> cast=<token>`; each token at least 32 characters and distinct. */
+export function parseProductServiceTokens(value: string): ReadonlyMap<string, 'town' | 'cast' | 'mail'> {
+  const tokens = new Map<string, 'town' | 'cast' | 'mail'>();
+  for (const entry of value.split(/[ ,]+/u).filter(Boolean)) {
+    const separator = entry.indexOf('=');
+    const product = entry.slice(0, separator);
+    const token = entry.slice(separator + 1);
+    if (separator < 0 || (product !== 'town' && product !== 'cast' && product !== 'mail')) {
+      throw new Error('PRODUCT_SERVICE_TOKENS entries must be <town|cast|mail>=<token>');
+    }
+    if (token.length < 32) throw new Error('PRODUCT_SERVICE_TOKENS tokens must be at least 32 characters');
+    if (tokens.has(token)) throw new Error('PRODUCT_SERVICE_TOKENS tokens must be distinct');
+    tokens.set(token, product);
+  }
+  return tokens;
 }
 
 // Entries are separated by spaces or commas. `name@example.com` admits one

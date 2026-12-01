@@ -112,3 +112,43 @@ describe('gateway configuration', () => {
     })).toThrow('invalid mail domain');
   });
 });
+
+describe('customer domain configuration', () => {
+  it('defaults to disabled sending, no product tokens and platform domains reserved', () => {
+    const config = loadConfig({ ...castNativeEnvironment, DOMAIN_SERVICE_URL: '', SES_REGION: ' ' });
+    expect(config.customerDomains.provider).toEqual({ kind: 'disabled' });
+    expect(config.customerDomains.productServiceTokens.size).toBe(0);
+    expect(config.customerDomains.platformDomains).toEqual(['agents.visca.ai', 'visca.ai']);
+    expect(config.customerDomains.domainService).toBeUndefined();
+  });
+
+  it('binds each product token to one product and refuses weak or shared tokens', () => {
+    const town = 't'.repeat(32);
+    const cast = 'c'.repeat(32);
+    const config = loadConfig({ ...castNativeEnvironment, PRODUCT_SERVICE_TOKENS: `town=${town}, cast=${cast}` });
+    expect([...config.customerDomains.productServiceTokens]).toEqual([[town, 'town'], [cast, 'cast']]);
+    expect(() => loadConfig({ ...castNativeEnvironment, PRODUCT_SERVICE_TOKENS: 'town=short' })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, PRODUCT_SERVICE_TOKENS: `town=${town} cast=${town}` })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, PRODUCT_SERVICE_TOKENS: `other=${town}` })).toThrow();
+  });
+
+  it('requires the full SES and domain service settings together', () => {
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_PROVIDER: 'ses', SES_REGION: 'ap-southeast-2' }))
+      .toThrow('SES_ACCOUNT_ID');
+    const ses = loadConfig({
+      ...castNativeEnvironment,
+      SYSTEM_MAIL_PROVIDER: 'ses',
+      SES_REGION: 'ap-southeast-2',
+      SES_ACCOUNT_ID: '123456789012',
+      SES_CONFIGURATION_SET: 'visca-system',
+    });
+    expect(ses.customerDomains.provider).toMatchObject({ kind: 'ses', region: 'ap-southeast-2', tenantPrefix: 'visca-org-' });
+    expect(() => loadConfig({ ...castNativeEnvironment, DOMAIN_SERVICE_URL: 'https://api.visca.ai/v1' }))
+      .toThrow('set together');
+  });
+
+  it('keeps the platform sender on a platform domain', () => {
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_PLATFORM_FROM: 'noreply@send.acme.com' }))
+      .toThrow('PLATFORM_DOMAINS');
+  });
+});

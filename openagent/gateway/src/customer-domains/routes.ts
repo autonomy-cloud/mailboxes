@@ -1,0 +1,266 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
+
+import { ZodError } from 'zod';
+
+import {
+  organizationMailboxEnsureSchema,
+  organizationMailboxRetireSchema,
+  organizationMailboxSendSchema,
+} from '../cast-mailbox-api.js';
+import { MailboxAliasRefusedError, type StalwartClient } from '../stalwart-client.js';
+import { parseDomainEvent, verifyDomainEventSignature } from './domain-service-client.js';
+import { domainUseRequestSchema, DomainUseConflictError } from './domain-uses.js';
+import { HostnameRefusedError, isOpaqueId } from './hostnames.js';
+import type { CustomerDomains } from './index.js';
+import { SendingPausedError } from './sending-provider.js';
+import { systemMailSendSchema, TemplateLinkRefusedError } from './system-mail.js';
+import type { Product } from './templates.js';
+
+type OrganizationMailboxes = Pick<
+  StalwartClient,
+  'ensureOrganizationMailbox' | 'retireOrganizationMailbox' | 'sendOrganizationMailbox'
+>;
+
+export type RouteHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => Promise<boolean>;
+
+/**
+ * Routes of the customer-domain features. Returns false for paths it does not
+ * own. Errors it does not recognise propagate to the server's handler, which
+ * keeps the existing refusal mapping (external mail refusals stay 403).
+ */
+export function customerDomainRoutes(input: {
+  customerDomains: CustomerDomains;
+  mailboxes: OrganizationMailboxes;
+  log?: (entry: Record<string, unknown>) => void;
+}): RouteHandler {
+  const { customerDomains, mailboxes } = input;
+  const { config } = customerDomains;
+  const log = input.log ?? ((entry: Record<string, unknown>) => console.info(JSON.stringify(entry)));
+  const processedEvents = new Map<string, number>();
+
+  return async (request, response, url) => {
+    try {
+      return await route(request, response, url);
+    } catch (error) {
+      const mapped = mapError(error);
+      if (!mapped) throw error;
+      json(response, mapped.status, { error: mapped.code, message: mapped.message });
+      return true;
+    }
+  };
+
+  async function route(request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean> {
+    // Records provider: domain service only.
+    if (url.pathname === '/internal/domain-uses' && request.method === 'POST') {
+      if (!(await authorizeDomainService(request, response))) return true;
+      const body = domainUseRequestSchema.parse(await readJson(request));
+      const result = await customerDomains.domainUses.provision(body);
+      log({
+        level: 'info',
+        event: 'domain_use.provisioned',
+        useId: body.use_id,
+        organizationId: body.organization_id,
+        hostname: body.hostname,
+        purpose: body.purpose,
+        created: result.created,
+      });
+      json(response, result.created ? 201 : 200, { records: result.records });
+      return true;
+    }
+    const useMatch = url.pathname.match(/^\/internal\/domain-uses\/([^/]+)$/u);
+    if (useMatch) {
+      if (!(await authorizeDomainService(request, response))) return true;
+      let useId = '';
+      try {
+        useId = decodeURIComponent(useMatch[1] ?? '');
+      } catch {
+        useId = '';
+      }
+      if (!isOpaqueId(useId)) throw new RouteError(400, 'invalid_request', 'Invalid use id');
+      if (request.method === 'GET') {
+        const status = await customerDomains.domainUses.status(useId);
+        if (!status) json(response, 404, { error: 'not_found' });
+        else json(response, 200, status);
+        return true;
+      }
+      if (request.method === 'DELETE') {
+        const result = await customerDomains.domainUses.remove(useId);
+        log({ level: 'info', event: 'domain_use.removed', useId, removed: result.removed });
+        response.writeHead(204, { 'Cache-Control': 'no-store' });
+        response.end();
+        return true;
+      }
+      return false;
+    }
+
+    // Signed domain-service events: drop cached readiness for the hostname.
+    if (url.pathname === '/v1/domain-events' && request.method === 'POST') {
+      if (!config.domainEventsWebhookSecret) {
+        json(response, 503, { error: 'service_not_configured', message: 'Domain events are not configured' });
+        return true;
+      }
+      const raw = await readBody(request, 64 * 1024);
+      const signature = request.headers['visca-signature'];
+      if (!verifyDomainEventSignature(
+        typeof signature === 'string' ? signature : undefined,
+        raw,
+        config.domainEventsWebhookSecret,
+      )) {
+        json(response, 401, { error: 'invalid_signature' });
+        return true;
+      }
+      const event = parseDomainEvent(parseJson(raw));
+      const now = Date.now();
+      for (const [id, at] of processedEvents) if (now - at > 72 * 3_600_000) processedEvents.delete(id);
+      const duplicate = processedEvents.has(event.id);
+      processedEvents.set(event.id, now);
+      if (!duplicate) customerDomains.systemMail.invalidate(event.data.hostname.toLowerCase());
+      json(response, 202, { accepted: true, duplicate });
+      return true;
+    }
+
+    // Product calls.
+    if (url.pathname === '/v1/system-mail/send' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = systemMailSendSchema.parse(await readJson(request));
+      const result = await customerDomains.systemMail.send(product, body);
+      log({
+        level: 'info',
+        event: 'system_mail.sent',
+        product,
+        template: body.template,
+        organizationId: body.organization_id,
+        senderKind: result.sender.kind,
+        senderHostname: result.sender.hostname,
+        messageId: result.message_id,
+      });
+      json(response, 202, result);
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/ensure' && request.method === 'POST') {
+      if (!authorizeProduct(request, response)) return true;
+      const body = organizationMailboxEnsureSchema.parse(await readJson(request));
+      const mailbox = await mailboxes.ensureOrganizationMailbox({
+        organizationId: body.organization_id,
+        mailboxId: body.mailbox_id,
+        displayName: body.display_name,
+        aliases: body.aliases,
+      }, (hostname) => customerDomains.agentDomainActive(body.organization_id, hostname));
+      json(response, mailbox.created ? 201 : 200, mailbox);
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/retire' && request.method === 'POST') {
+      if (!authorizeProduct(request, response)) return true;
+      const body = organizationMailboxRetireSchema.parse(await readJson(request));
+      json(response, 200, await mailboxes.retireOrganizationMailbox({
+        organizationId: body.organization_id,
+        mailboxId: body.mailbox_id,
+      }));
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/send' && request.method === 'POST') {
+      if (!authorizeProduct(request, response)) return true;
+      const { organization_id: organizationId, mailbox_id: mailboxId, ...content } =
+        organizationMailboxSendSchema.parse(await readJson(request, 16 * 1024 * 1024));
+      json(response, 202, await mailboxes.sendOrganizationMailbox({ organizationId, mailboxId, ...content }));
+      return true;
+    }
+    return false;
+  }
+
+  function authorizeProduct(request: IncomingMessage, response: ServerResponse): Product | undefined {
+    if (config.productServiceTokens.size === 0) {
+      json(response, 503, { error: 'service_not_configured', message: 'Product authentication is not configured' });
+      return undefined;
+    }
+    const supplied = bearerToken(request);
+    let product: Product | undefined;
+    // Compare against every token so timing does not reveal which product matched.
+    for (const [token, name] of config.productServiceTokens) {
+      if (constantTimeEqual(supplied, token)) product = name;
+    }
+    if (!product) json(response, 401, { error: 'invalid_token', message: 'Valid bearer token required' });
+    return product;
+  }
+
+  /** The shared token (local and transition) or a Visca Identity service token. */
+  async function authorizeDomainService(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
+    const verifier = customerDomains.domainUsesVerifier;
+    if (!config.domainUsesToken && !verifier) {
+      json(response, 503, { error: 'service_not_configured', message: 'Service authentication is not configured' });
+      return false;
+    }
+    const supplied = bearerToken(request);
+    if (config.domainUsesToken && constantTimeEqual(supplied, config.domainUsesToken)) return true;
+    if (verifier && await verifier.verify(supplied)) return true;
+    json(response, 401, { error: 'invalid_token', message: 'Valid bearer token required' });
+    return false;
+  }
+}
+
+class RouteError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+function mapError(error: unknown): { status: number; code: string; message: string } | undefined {
+  if (error instanceof RouteError) return { status: error.status, code: error.code, message: error.message };
+  if (error instanceof ZodError) {
+    return { status: 400, code: 'invalid_request', message: 'Request body does not match the API contract' };
+  }
+  if (error instanceof HostnameRefusedError) return { status: 422, code: error.code, message: error.message };
+  if (error instanceof DomainUseConflictError) return { status: 409, code: error.code, message: error.message };
+  if (error instanceof SendingPausedError) {
+    return { status: 409, code: 'organization_sending_paused', message: error.message };
+  }
+  if (error instanceof TemplateLinkRefusedError) return { status: 422, code: 'link_not_allowed', message: error.message };
+  if (error instanceof MailboxAliasRefusedError) return { status: 409, code: 'alias_domain_not_active', message: error.message };
+  return undefined;
+}
+
+function constantTimeEqual(supplied: string | undefined, expected: string): boolean {
+  if (!supplied) return false;
+  const left = createHash('sha256').update(supplied, 'utf8').digest();
+  const right = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(left, right);
+}
+
+function bearerToken(request: IncomingMessage): string | undefined {
+  return request.headers.authorization?.match(/^Bearer\s+(.+)$/iu)?.[1];
+}
+
+async function readJson(request: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
+  return parseJson(await readBody(request, maxBytes));
+}
+
+async function readBody(request: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.byteLength;
+    if (total > maxBytes) throw new RouteError(413, 'invalid_request', 'Request body is too large');
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+function parseJson(raw: Buffer): unknown {
+  try {
+    return JSON.parse(raw.toString('utf8'));
+  } catch {
+    throw new RouteError(400, 'invalid_request', 'Request body must be valid JSON');
+  }
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  response.end(JSON.stringify(body));
+}

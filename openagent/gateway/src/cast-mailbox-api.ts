@@ -46,10 +46,7 @@ const attachmentSchema = z.object({
   contentBase64: z.string().max(10 * 1024 * 1024).regex(/^[a-z0-9+/]*={0,2}$/iu),
 }).strict();
 
-export const castMailboxSendSchema = z.object({
-  permanentAddress: emailAddress.optional(),
-  workspaceId: immutableId,
-  agentId: immutableId,
+const mailboxSendContentShape = {
   from: sender,
   to: recipientList,
   cc: recipientList,
@@ -61,7 +58,15 @@ export const castMailboxSendSchema = z.object({
   inReplyTo: z.string().trim().max(998).optional(),
   references: z.array(z.string().trim().min(1).max(998)).max(100).default([]),
   attachments: z.array(attachmentSchema).max(32).default([]),
-}).strict().superRefine((value, context) => {
+};
+
+function refineMailboxSendContent(
+  value: {
+    to: string[]; cc: string[]; bcc: string[]; text?: string | undefined; html?: string | undefined;
+    subject: string; messageId: string; inReplyTo?: string | undefined; references: string[];
+  },
+  context: z.core.$RefinementCtx,
+): void {
   if (value.to.length + value.cc.length + value.bcc.length === 0) {
     context.addIssue({ code: 'custom', message: 'At least one recipient is required' });
   }
@@ -78,7 +83,34 @@ export const castMailboxSendSchema = z.object({
       context.addIssue({ code: 'custom', message: `${name} must not contain line breaks` });
     }
   }
-});
+}
+
+export const castMailboxSendSchema = z.object({
+  permanentAddress: emailAddress.optional(),
+  workspaceId: immutableId,
+  agentId: immutableId,
+  ...mailboxSendContentShape,
+}).strict().superRefine(refineMailboxSendContent);
+
+const organizationId = z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/u);
+
+export const organizationMailboxEnsureSchema = z.object({
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  display_name: z.string().trim().min(1).max(256),
+  aliases: z.array(emailAddress).max(64).default([]),
+}).strict();
+
+export const organizationMailboxRetireSchema = z.object({
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+}).strict();
+
+export const organizationMailboxSendSchema = z.object({
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  ...mailboxSendContentShape,
+}).strict().superRefine(refineMailboxSendContent);
 
 export const castCalendarEventSchema = z.object({
   title: z.string().trim().min(1).max(512),
