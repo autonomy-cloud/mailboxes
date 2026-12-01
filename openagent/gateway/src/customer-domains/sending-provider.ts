@@ -13,6 +13,9 @@ import {
   SESv2Client,
   SendEmailCommand,
 } from '@aws-sdk/client-sesv2';
+import { createHash } from 'node:crypto';
+
+import type { Owner } from './hostnames.js';
 
 /**
  * The outbound sending provider for customer domains.
@@ -35,14 +38,14 @@ export interface SendingProvider {
    */
   ensureIdentity(input: {
     hostname: string;
-    organizationId: string;
+    owner: Owner;
     selector: string;
     key?: { privateKeyPkcs8Base64: string };
     mailFromHostname: string;
   }): Promise<'ready' | 'key_required'>;
   identityStatus(hostname: string): Promise<IdentityStatus>;
-  removeIdentity(hostname: string, organizationId: string): Promise<void>;
-  organizationSendingPaused(organizationId: string): Promise<boolean>;
+  removeIdentity(hostname: string, owner: Owner): Promise<void>;
+  organizationSendingPaused(owner: Owner): Promise<boolean>;
   send(message: OutboundMessage): Promise<{ providerMessageId: string }>;
 }
 
@@ -60,7 +63,7 @@ export function identityReady(status: IdentityStatus): boolean {
 
 export type OutboundMessage = {
   /** Present when sending as a customer domain; absent for the platform sender. */
-  organizationId?: string;
+  owner?: Owner;
   from: { address: string; name?: string };
   replyTo?: string;
   to: string;
@@ -123,14 +126,22 @@ export class SesSendingProvider implements SendingProvider {
     this.feedbackMxHost = `feedback-smtp.${settings.region}.amazonses.com`;
   }
 
-  tenantName(organizationId: string): string {
-    // Tenant names allow letters, digits, '-' and '_' (max 64).
-    return `${this.#settings.tenantPrefix}${organizationId}`.slice(0, 64);
+  /**
+   * One SES tenant per owner pair. Names allow letters, digits, '-' and '_'
+   * (max 64) while owner ids may contain both, so the name is a digest of the
+   * pair; the readable ids are on the tenant's tags.
+   */
+  tenantName(owner: Owner): string {
+    const digest = createHash('sha256')
+      .update(`${owner.tenantId}\n${owner.organizationId}`, 'utf8')
+      .digest('hex')
+      .slice(0, 40);
+    return `${this.#settings.tenantPrefix}${digest}`;
   }
 
   async ensureIdentity(input: {
     hostname: string;
-    organizationId: string;
+    owner: Owner;
     selector: string;
     key?: { privateKeyPkcs8Base64: string };
     mailFromHostname: string;
@@ -146,7 +157,7 @@ export class SesSendingProvider implements SendingProvider {
           EmailIdentity: input.hostname,
           DkimSigningAttributes: dkimSigningAttributes,
           ConfigurationSetName: this.#settings.configurationSetName,
-          Tags: [{ Key: 'visca:organization', Value: input.organizationId }],
+          Tags: ownerTags(input.owner),
         }));
       } catch (error) {
         // Created concurrently: re-read once and continue as an update.
@@ -168,14 +179,14 @@ export class SesSendingProvider implements SendingProvider {
       // domain anyway because readiness requires the MAIL FROM check.
       BehaviorOnMxFailure: 'USE_DEFAULT_VALUE',
     }));
-    await this.#ensureTenant(input.organizationId);
+    await this.#ensureTenant(input.owner);
     for (const resourceArn of [
       this.#identityArn(input.hostname),
       this.#configurationSetArn(),
     ]) {
       try {
         await this.#client.send(new CreateTenantResourceAssociationCommand({
-          TenantName: this.tenantName(input.organizationId),
+          TenantName: this.tenantName(input.owner),
           ResourceArn: resourceArn,
         }));
       } catch (error) {
@@ -210,10 +221,10 @@ export class SesSendingProvider implements SendingProvider {
     }
   }
 
-  async removeIdentity(hostname: string, organizationId: string): Promise<void> {
+  async removeIdentity(hostname: string, owner: Owner): Promise<void> {
     try {
       await this.#client.send(new DeleteTenantResourceAssociationCommand({
-        TenantName: this.tenantName(organizationId),
+        TenantName: this.tenantName(owner),
         ResourceArn: this.#identityArn(hostname),
       }));
     } catch (error) {
@@ -226,10 +237,10 @@ export class SesSendingProvider implements SendingProvider {
     }
   }
 
-  async organizationSendingPaused(organizationId: string): Promise<boolean> {
+  async organizationSendingPaused(owner: Owner): Promise<boolean> {
     try {
       const response = await this.#client.send(new GetTenantCommand({
-        TenantName: this.tenantName(organizationId),
+        TenantName: this.tenantName(owner),
       }));
       return response.Tenant?.SendingStatus === 'DISABLED';
     } catch (error) {
@@ -257,17 +268,17 @@ export class SesSendingProvider implements SendingProvider {
       },
       EmailTags: Object.entries(message.tags).map(([Name, Value]) => ({ Name, Value })),
       ConfigurationSetName: this.#settings.configurationSetName,
-      ...(message.organizationId ? { TenantName: this.tenantName(message.organizationId) } : {}),
+      ...(message.owner ? { TenantName: this.tenantName(message.owner) } : {}),
     }));
     if (!response.MessageId) throw new Error('Sending provider returned no message id');
     return { providerMessageId: response.MessageId };
   }
 
-  async #ensureTenant(organizationId: string): Promise<void> {
+  async #ensureTenant(owner: Owner): Promise<void> {
     try {
       await this.#client.send(new CreateTenantCommand({
-        TenantName: this.tenantName(organizationId),
-        Tags: [{ Key: 'visca:organization', Value: organizationId }],
+        TenantName: this.tenantName(owner),
+        Tags: ownerTags(owner),
         // A bounce or complaint for one organization never suppresses the
         // same address for another organization.
         SuppressionAttributes: {
@@ -287,6 +298,13 @@ export class SesSendingProvider implements SendingProvider {
   #configurationSetArn(): string {
     return `arn:aws:ses:${this.#settings.region}:${this.#settings.accountId}:configuration-set/${this.#settings.configurationSetName}`;
   }
+}
+
+function ownerTags(owner: Owner): Array<{ Key: string; Value: string }> {
+  return [
+    { Key: 'visca:tenant', Value: owner.tenantId },
+    { Key: 'visca:organization', Value: owner.organizationId },
+  ];
 }
 
 /** RFC 2047 encode non-ASCII names; quote ASCII names. */

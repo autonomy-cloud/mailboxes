@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import type { MailPurpose } from './hostnames.js';
+import type { MailPurpose, Owner } from './hostnames.js';
 import { MAIL_PURPOSES } from './hostnames.js';
 
 /**
@@ -17,6 +17,7 @@ export type UseState = 'active' | 'removed';
 
 export type UseMarker = {
   useId: string;
+  tenantId: string;
   organizationId: string;
   purpose: MailPurpose;
   state: UseState;
@@ -40,8 +41,8 @@ export type StoredSignature = {
 export class DomainAlreadyExistsError extends Error {}
 
 export interface DomainUseStore {
-  ensureOrganizationTenant(organizationId: string): Promise<string>;
-  findOrganizationTenant(organizationId: string): Promise<string | undefined>;
+  ensureOrganizationTenant(owner: Owner): Promise<string>;
+  findOrganizationTenant(owner: Owner): Promise<string | undefined>;
   findDomainByHostname(hostname: string): Promise<StoredMailDomain | undefined>;
   findDomainByUseId(useId: string): Promise<StoredMailDomain | undefined>;
   listOrganizationDomains(tenantId: string): Promise<StoredMailDomain[]>;
@@ -57,8 +58,18 @@ export interface DomainUseStore {
   deleteSignature(id: string): Promise<void>;
 }
 
-export function organizationTenantName(organizationId: string): string {
-  return `visca-org:${organizationId}`;
+const TENANT_NAME_PREFIX = 'visca-org:';
+
+/** Mail-server tenant of one owner: `visca-org:<tenant_id>:<organization_id>`. Ids never contain ':'. */
+export function organizationTenantName(owner: Owner): string {
+  return `${TENANT_NAME_PREFIX}${owner.tenantId}:${owner.organizationId}`;
+}
+
+export function ownerFromTenantName(name: string): Owner | undefined {
+  if (!name.startsWith(TENANT_NAME_PREFIX)) return undefined;
+  const [tenantId, organizationId, ...rest] = name.slice(TENANT_NAME_PREFIX.length).split(':');
+  if (!tenantId || !organizationId || rest.length > 0) return undefined;
+  return { tenantId, organizationId };
 }
 
 /** One alphanumeric word that the registry's text index can match exactly. */
@@ -71,6 +82,7 @@ export function encodeMarker(marker: UseMarker): string {
     'Visca domain use',
     `ref=${useSearchToken(marker.useId)}`,
     `use=${marker.useId}`,
+    `tenant=${marker.tenantId}`,
     `org=${marker.organizationId}`,
     `purpose=${marker.purpose}`,
     `state=${marker.state}`,
@@ -86,15 +98,16 @@ export function decodeMarker(description: unknown): UseMarker | undefined {
     fields.set(part.slice(0, separator).trim(), part.slice(separator + 1).trim());
   }
   const useId = fields.get('use');
+  const tenantId = fields.get('tenant');
   const organizationId = fields.get('org');
   const purpose = fields.get('purpose') as MailPurpose | undefined;
   const state = fields.get('state');
   if (
-    !useId || !organizationId || !purpose || !MAIL_PURPOSES.includes(purpose) ||
+    !useId || !tenantId || !organizationId || !purpose || !MAIL_PURPOSES.includes(purpose) ||
     (state !== 'active' && state !== 'removed') ||
     fields.get('ref') !== useSearchToken(useId)
   ) return undefined;
-  return { useId, organizationId, purpose, state };
+  return { useId, tenantId, organizationId, purpose, state };
 }
 
 export type RegistryCall = (
@@ -114,15 +127,15 @@ export class StalwartDomainUseStore implements DomainUseStore {
     this.#call = call;
   }
 
-  async ensureOrganizationTenant(organizationId: string): Promise<string> {
-    const existing = await this.findOrganizationTenant(organizationId);
+  async ensureOrganizationTenant(owner: Owner): Promise<string> {
+    const existing = await this.findOrganizationTenant(owner);
     if (existing) return existing;
-    const name = organizationTenantName(organizationId);
+    const name = organizationTenantName(owner);
     const response = await this.#call('x:Tenant/set', {
       create: {
         organization: {
           name,
-          description: `Visca organization ${organizationId}`,
+          description: `Visca organization ${owner.organizationId} in tenant ${owner.tenantId}`,
           roles: { '@type': 'Default' },
           permissions: { '@type': 'Inherit' },
           quotas: {},
@@ -140,8 +153,8 @@ export class StalwartDomainUseStore implements DomainUseStore {
     throw new Error(`Organization tenant creation failed: ${JSON.stringify(failures(response))}`);
   }
 
-  async findOrganizationTenant(organizationId: string): Promise<string | undefined> {
-    const name = organizationTenantName(organizationId);
+  async findOrganizationTenant(owner: Owner): Promise<string | undefined> {
+    const name = organizationTenantName(owner);
     return this.#tenantIds.get(name) ?? this.#scanTenant(name);
   }
 

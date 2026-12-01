@@ -9,6 +9,7 @@ import {
   type UseMarker,
 } from './store.js';
 import { createPublicKey, createPrivateKey } from 'node:crypto';
+import { ownerKey, type Owner } from './hostnames.js';
 
 export class MemoryDomainUseStore implements DomainUseStore {
   tenants = new Map<string, string>();
@@ -17,8 +18,8 @@ export class MemoryDomainUseStore implements DomainUseStore {
   #next = 1;
   failNextSignature = false;
 
-  async ensureOrganizationTenant(organizationId: string): Promise<string> {
-    const name = organizationTenantName(organizationId);
+  async ensureOrganizationTenant(owner: Owner): Promise<string> {
+    const name = organizationTenantName(owner);
     let id = this.tenants.get(name);
     if (!id) {
       id = `t${this.#next++}`;
@@ -27,8 +28,8 @@ export class MemoryDomainUseStore implements DomainUseStore {
     return id;
   }
 
-  async findOrganizationTenant(organizationId: string): Promise<string | undefined> {
-    return this.tenants.get(organizationTenantName(organizationId));
+  async findOrganizationTenant(owner: Owner): Promise<string | undefined> {
+    return this.tenants.get(organizationTenantName(owner));
   }
 
   /** Simulates a domain another owner (e.g. a Cast workspace) already registered. */
@@ -98,7 +99,7 @@ export class MemoryDomainUseStore implements DomainUseStore {
   }
 }
 
-type FakeIdentity = { organizationId: string; selector: string; privateKey: string; mailFrom: string; verified: boolean };
+type FakeIdentity = { owner: Owner; selector: string; privateKey: string; mailFrom: string; verified: boolean };
 
 export class FakeSendingProvider implements SendingProvider {
   readonly name = 'fake';
@@ -112,7 +113,7 @@ export class FakeSendingProvider implements SendingProvider {
 
   async ensureIdentity(input: {
     hostname: string;
-    organizationId: string;
+    owner: Owner;
     selector: string;
     key?: { privateKeyPkcs8Base64: string };
     mailFromHostname: string;
@@ -125,7 +126,7 @@ export class FakeSendingProvider implements SendingProvider {
     if (!existing || existing.selector !== input.selector) {
       if (!input.key) return 'key_required';
       this.identities.set(input.hostname, {
-        organizationId: input.organizationId,
+        owner: input.owner,
         selector: input.selector,
         privateKey: input.key.privateKeyPkcs8Base64,
         mailFrom: input.mailFromHostname,
@@ -158,8 +159,8 @@ export class FakeSendingProvider implements SendingProvider {
     this.identities.delete(hostname);
   }
 
-  async organizationSendingPaused(organizationId: string): Promise<boolean> {
-    return this.paused.has(organizationId);
+  async organizationSendingPaused(owner: Owner): Promise<boolean> {
+    return this.paused.has(ownerKey(owner));
   }
 
   async send(message: OutboundMessage): Promise<{ providerMessageId: string }> {
@@ -173,9 +174,10 @@ export class FakeResolver implements HostnameResolver {
   failing = false;
   invalidated: string[] = [];
 
-  activate(hostname: string, organizationId: string, purpose: string): void {
+  activate(hostname: string, organizationId: string, purpose: string, tenantId = 'default'): void {
     this.entries.set(hostname, {
       hostname,
+      tenant_id: tenantId,
       organization_id: organizationId,
       product: 'mail',
       purpose,

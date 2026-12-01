@@ -1,7 +1,9 @@
 import type { CustomerDomainsConfig } from '../config.js';
 import type { StalwartClient } from '../stalwart-client.js';
+import type { Owner } from './hostnames.js';
 import {
   DomainServiceClient,
+  resolvesActiveFor,
   UnconfiguredHostnameResolver,
   type HostnameResolver,
 } from './domain-service-client.js';
@@ -12,7 +14,7 @@ import {
   SesSendingProvider,
   type SendingProvider,
 } from './sending-provider.js';
-import { StalwartDomainUseStore, organizationTenantName, type DomainUseStore } from './store.js';
+import { StalwartDomainUseStore, ownerFromTenantName, type DomainUseStore } from './store.js';
 import { ServiceJwtVerifier } from './service-jwt.js';
 import { SystemMailService } from './system-mail.js';
 
@@ -24,8 +26,8 @@ export type CustomerDomains = {
   provider: SendingProvider;
   /** Verifies the domain service's client-credentials tokens, when configured. */
   domainUsesVerifier?: Pick<ServiceJwtVerifier, 'verify'>;
-  /** Whether `hostname` is an active agent mail domain of `organizationId` (inbound and aliases). */
-  agentDomainActive(organizationId: string, hostname: string): Promise<boolean>;
+  /** Whether `hostname` is an active agent mail domain of `owner` (inbound and aliases). */
+  agentDomainActive(owner: Owner, hostname: string): Promise<boolean>;
   /** Whether `hostname` may send to outside recipients for the tenant (also needs the provider). */
   agentDomainSendable(senderDomain: string, tenantName: string): Promise<boolean>;
 };
@@ -69,15 +71,11 @@ export function createCustomerDomains(input: {
     },
   });
 
-  async function agentDomainActive(organizationId: string, hostname: string): Promise<boolean> {
-    const owned = (await domainUses.organizationDomains(organizationId, 'agent_mail'))
+  async function agentDomainActive(owner: Owner, hostname: string): Promise<boolean> {
+    const owned = (await domainUses.organizationDomains(owner, 'agent_mail'))
       .some((domain) => domain.hostname === hostname);
     if (!owned) return false;
-    const resolved = await resolver.resolve(hostname);
-    return Boolean(
-      resolved && resolved.organization_id === organizationId &&
-      resolved.purpose === 'agent_mail' && resolved.kind === 'custom' && resolved.status === 'active',
-    );
+    return resolvesActiveFor(await resolver.resolve(hostname), owner, 'agent_mail');
   }
 
   const domainUsesVerifier = input.domainUsesVerifier ??
@@ -92,11 +90,10 @@ export function createCustomerDomains(input: {
     provider,
     agentDomainActive,
     async agentDomainSendable(senderDomain, tenantName) {
-      const prefix = organizationTenantName('');
-      if (!tenantName.startsWith(prefix)) return false;
-      const organizationId = tenantName.slice(prefix.length);
+      const owner = ownerFromTenantName(tenantName);
+      if (!owner) return false;
       try {
-        return await agentDomainActive(organizationId, senderDomain) &&
+        return await agentDomainActive(owner, senderDomain) &&
           identityReady(await provider.identityStatus(senderDomain));
       } catch {
         return false;

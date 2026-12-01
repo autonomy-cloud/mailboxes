@@ -39,7 +39,7 @@ describe('SesSendingProvider', () => {
     const provider = new SesSendingProvider(settings, ses as never);
     const outcome = await provider.ensureIdentity({
       hostname: 'send.acme.com',
-      organizationId: 'org_acme',
+      owner: { tenantId: 'default', organizationId: 'org_acme' },
       selector: 'visca1',
       key: { privateKeyPkcs8Base64: 'KEY' },
       mailFromHostname: 'bounce.send.acme.com',
@@ -58,8 +58,12 @@ describe('SesSendingProvider', () => {
       DkimSigningAttributes: { DomainSigningSelector: 'visca1', DomainSigningPrivateKey: 'KEY' },
       ConfigurationSetName: 'visca-system',
     });
+    const tenantName = provider.tenantName({ tenantId: 'default', organizationId: 'org_acme' });
+    expect(tenantName).toMatch(/^visca-org-[0-9a-f]{40}$/u);
+    expect(tenantName).not.toBe(provider.tenantName({ tenantId: 'enterprise1', organizationId: 'org_acme' }));
     expect(ses.sent[3]?.input).toMatchObject({
-      TenantName: 'visca-org-org_acme',
+      TenantName: tenantName,
+      Tags: [{ Key: 'visca:tenant', Value: 'default' }, { Key: 'visca:organization', Value: 'org_acme' }],
       SuppressionAttributes: { SuppressionScope: 'TENANT' },
     });
     expect(ses.sent[4]?.input.ResourceArn).toBe('arn:aws:ses:ap-southeast-2:123456789012:identity/send.acme.com');
@@ -69,7 +73,7 @@ describe('SesSendingProvider', () => {
   it('asks for a key instead of guessing when the identity is missing or uses another selector', async () => {
     const missing = new SesSendingProvider(settings, client({ GetEmailIdentityCommand: notFound }) as never);
     expect(await missing.ensureIdentity({
-      hostname: 'send.acme.com', organizationId: 'o', selector: 'visca1', mailFromHostname: 'bounce.send.acme.com',
+      hostname: 'send.acme.com', owner: { tenantId: 'default', organizationId: 'o' }, selector: 'visca1', mailFromHostname: 'bounce.send.acme.com',
     })).toBe('key_required');
 
     const other = client({
@@ -77,10 +81,10 @@ describe('SesSendingProvider', () => {
     });
     const provider = new SesSendingProvider(settings, other as never);
     expect(await provider.ensureIdentity({
-      hostname: 'send.acme.com', organizationId: 'o', selector: 'visca2', mailFromHostname: 'bounce.send.acme.com',
+      hostname: 'send.acme.com', owner: { tenantId: 'default', organizationId: 'o' }, selector: 'visca2', mailFromHostname: 'bounce.send.acme.com',
     })).toBe('key_required');
     expect(await provider.ensureIdentity({
-      hostname: 'send.acme.com', organizationId: 'o', selector: 'visca2', mailFromHostname: 'bounce.send.acme.com',
+      hostname: 'send.acme.com', owner: { tenantId: 'default', organizationId: 'o' }, selector: 'visca2', mailFromHostname: 'bounce.send.acme.com',
       key: { privateKeyPkcs8Base64: 'KEY2' },
     })).toBe('ready');
     expect(other.sent.find((call) => call.name === PutEmailIdentityDkimSigningAttributesCommand.name)?.input)
@@ -98,7 +102,7 @@ describe('SesSendingProvider', () => {
     });
     const provider = new SesSendingProvider(settings, ses as never);
     expect(await provider.ensureIdentity({
-      hostname: 'send.acme.com', organizationId: 'o', selector: 'visca1', mailFromHostname: 'bounce.send.acme.com',
+      hostname: 'send.acme.com', owner: { tenantId: 'default', organizationId: 'o' }, selector: 'visca1', mailFromHostname: 'bounce.send.acme.com',
     })).toBe('ready');
   });
 
@@ -123,7 +127,7 @@ describe('SesSendingProvider', () => {
     });
     const provider = new SesSendingProvider(settings, ses as never);
     await provider.send({
-      organizationId: 'org_acme',
+      owner: { tenantId: 'default', organizationId: 'org_acme' },
       from: { address: 'noreply@send.acme.com', name: 'Acme "HQ"' },
       to: 'a@example.com',
       subject: 's',
@@ -133,11 +137,11 @@ describe('SesSendingProvider', () => {
     });
     expect(ses.sent.find((call) => call.name === SendEmailCommand.name)?.input).toMatchObject({
       FromEmailAddress: '"Acme \\"HQ\\"" <noreply@send.acme.com>',
-      TenantName: 'visca-org-org_acme',
+      TenantName: provider.tenantName({ tenantId: 'default', organizationId: 'org_acme' }),
       ConfigurationSetName: 'visca-system',
       EmailTags: [{ Name: 'product', Value: 'town' }],
     });
-    expect(await provider.organizationSendingPaused('org_acme')).toBe(true);
+    expect(await provider.organizationSendingPaused({ tenantId: 'default', organizationId: 'org_acme' })).toBe(true);
     expect(ses.sent.at(-1)?.name).toBe(GetTenantCommand.name);
   });
 });

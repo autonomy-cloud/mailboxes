@@ -81,7 +81,7 @@ async function start() {
   return { call, provider, resolver, store, mailboxCalls };
 }
 
-const use = { use_id: 'use_1', organization_id: 'org_acme', hostname: 'send.acme.com', purpose: 'system_mail' };
+const use = { use_id: 'use_1', tenant_id: 'default', organization_id: 'org_acme', hostname: 'send.acme.com', purpose: 'system_mail' };
 
 describe('records provider routes', () => {
   it('requires the domain service token; product tokens are not enough', async () => {
@@ -102,13 +102,13 @@ describe('records provider routes', () => {
     expect((await second.json() as { records: unknown }).records).toEqual(records);
 
     const stolen = await call('/internal/domain-uses', {
-      body: { ...use, use_id: 'use_x', organization_id: 'org_evil' }, token: domainToken,
+      body: { ...use, use_id: 'use_x', tenant_id: 'default', organization_id: 'org_evil' }, token: domainToken,
     });
     expect(stolen.status).toBe(409);
     expect(await stolen.json()).toMatchObject({ error: 'hostname_owned_elsewhere' });
 
     const status = await call('/internal/domain-uses/use_1', { method: 'GET', token: domainToken });
-    expect(await status.json()).toMatchObject({ organization_id: 'org_acme', state: 'active', sending: 'pending' });
+    expect(await status.json()).toMatchObject({ tenant_id: 'default', organization_id: 'org_acme', state: 'active', sending: 'pending' });
 
     expect((await call('/internal/domain-uses/use_1', { method: 'DELETE', token: domainToken })).status).toBe(204);
     expect((await call('/internal/domain-uses/use_1', { method: 'DELETE', token: domainToken })).status).toBe(204);
@@ -137,7 +137,7 @@ describe('records provider routes', () => {
 describe('system mail and domain event routes', () => {
   it('binds the product to its token and sends through the platform when no domain is active', async () => {
     const { call, provider } = await start();
-    const body = { organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com', variables: { code: 'AB12', expires_in_minutes: 5 } };
+    const body = { tenant_id: 'default', organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com', variables: { code: 'AB12', expires_in_minutes: 5 } };
     expect((await call('/v1/system-mail/send', { body })).status).toBe(401);
     expect((await call('/v1/system-mail/send', { body, token: domainToken })).status).toBe(401);
     const sent = await call('/v1/system-mail/send', { body, token: castToken });
@@ -151,7 +151,7 @@ describe('system mail and domain event routes', () => {
     const { call, resolver } = await start();
     const body = JSON.stringify({
       id: 'evt_1', type: 'domain_use.degraded', created_at: '2026-12-01T00:00:00Z',
-      data: { organization_id: 'org_acme', hostname: 'send.acme.com', status: 'degraded' },
+      data: { tenant_id: 'default', organization_id: 'org_acme', hostname: 'send.acme.com', status: 'degraded' },
     });
     const timestamp = Math.floor(Date.now() / 1_000);
     const signature = `t=${timestamp},v1=${createHmac('sha256', eventsSecret).update(`${timestamp}.${body}`).digest('hex')}`;
@@ -167,7 +167,7 @@ describe('system mail and domain event routes', () => {
     const { call, mailboxCalls } = await start();
     const response = await call('/v1/organization-mailboxes/ensure', {
       token: townToken,
-      body: { organization_id: 'org_acme', mailbox_id: 'm1', display_name: 'Sales', aliases: ['sales@agents.acme.com'] },
+      body: { tenant_id: 'default', organization_id: 'org_acme', mailbox_id: 'm1', display_name: 'Sales', aliases: ['sales@agents.acme.com'] },
     });
     expect(response.status).toBe(201);
     expect(mailboxCalls).toHaveLength(1);
@@ -192,5 +192,22 @@ describe('parseBearerToken', () => {
     expect(parseBearerToken(`bearer ${' '.repeat(1_000_000)}x`)).toBe('x');
     expect(parseBearerToken(`bearer ${' '.repeat(1_000_000)}`)).toBeUndefined();
     expect(performance.now() - started).toBeLessThan(500);
+  });
+});
+
+describe('owner pair in product bodies (contract v1.5)', () => {
+  it('answers 422 owner_incomplete for half an owner and 400 for a mailbox without tenant', async () => {
+    const { call } = await start();
+    const half = await call('/v1/system-mail/send', {
+      token: townToken,
+      body: { organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com', variables: { code: 'AB12', expires_in_minutes: 5 } },
+    });
+    expect(half.status).toBe(422);
+    expect(await half.json()).toMatchObject({ error: 'owner_incomplete' });
+    const mailbox = await call('/v1/organization-mailboxes/ensure', {
+      token: townToken,
+      body: { organization_id: 'org_acme', mailbox_id: 'm1', display_name: 'Sales', aliases: [] },
+    });
+    expect(mailbox.status).toBe(400);
   });
 });

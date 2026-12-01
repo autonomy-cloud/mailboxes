@@ -69,3 +69,19 @@ export function customerDomainOf(
 export function isOpaqueId(value: unknown): value is string {
   return typeof value === 'string' && OPAQUE_ID.test(value);
 }
+
+/**
+ * The owner of every customer-domain object (contract v1.5): an Identity tenant
+ * and an organization inside it. Organization ids are unique only per tenant,
+ * so the two are always stored, compared and cached together.
+ */
+export type Owner = { tenantId: string; organizationId: string };
+
+export function sameOwner(left: Owner, right: Owner): boolean {
+  return left.tenantId === right.tenantId && left.organizationId === right.organizationId;
+}
+
+/** Stable cache/map key; ids cannot contain a newline. */
+export function ownerKey(owner: Owner): string {
+  return `${owner.tenantId}\n${owner.organizationId}`;
+}

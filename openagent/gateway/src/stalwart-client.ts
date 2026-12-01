@@ -1,4 +1,5 @@
 import type { GatewayConfig } from './config.js';
+import type { Owner } from './customer-domains/hostnames.js';
 import { organizationTenantName } from './customer-domains/store.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveTxt } from 'node:dns/promises';
@@ -145,22 +146,34 @@ export const MAX_EXTERNAL_MESSAGE_RECIPIENTS = 50;
 export class MailboxAliasRefusedError extends Error {}
 
 export type OrganizationMailboxEnsureInput = {
-  organizationId: string;
+  owner: Owner;
   mailboxId: string;
   displayName: string;
   aliases: string[];
 };
 
-export function organizationMailDomain(organizationId: string, mailDomain: string): string {
-  const normalized = normalizedImmutableId(organizationId, 'organizationId');
-  if (normalized.length > 59) throw new Error('organizationId is too long for a mail domain');
-  return `org-${normalized}.${mailDomain.toLowerCase()}`;
+export class InvalidMailboxOwnerError extends Error {}
+
+/**
+ * Platform mail domain of one owner: `org-<organization>-<tenant>.<mail domain>`.
+ * Both ids must already be lowercase letters and digits, so the label is
+ * unambiguous and the same organization id in two tenants never shares it.
+ */
+export function organizationMailDomain(owner: Owner, mailDomain: string): string {
+  for (const [name, value] of [['tenant_id', owner.tenantId], ['organization_id', owner.organizationId]] as const) {
+    if (!/^[a-z0-9]+$/u.test(value)) {
+      throw new InvalidMailboxOwnerError(`${name} must be lowercase letters and digits for mailbox addresses`);
+    }
+  }
+  const label = `org-${owner.organizationId}-${owner.tenantId}`;
+  if (label.length > 63) throw new InvalidMailboxOwnerError('tenant_id and organization_id are too long for a mail domain');
+  return `${label}.${mailDomain.toLowerCase()}`;
 }
 
-export function organizationMailboxAddress(mailboxId: string, organizationId: string, mailDomain: string): string {
+export function organizationMailboxAddress(mailboxId: string, owner: Owner, mailDomain: string): string {
   const normalized = normalizedImmutableId(mailboxId, 'mailboxId');
   if (normalized.length > 60) throw new Error('mailboxId is too long for a mailbox local part');
-  return `mbx-${normalized}@${organizationMailDomain(organizationId, mailDomain)}`;
+  return `mbx-${normalized}@${organizationMailDomain(owner, mailDomain)}`;
 }
 
 export class StalwartClient {
@@ -551,7 +564,7 @@ export class StalwartClient {
     input: OrganizationMailboxEnsureInput,
     aliasDomainActive: (domain: string) => Promise<boolean>,
   ): Promise<ProvisionedMailbox & { aliases: string[]; tenantId: string; created: boolean }> {
-    const address = organizationMailboxAddress(input.mailboxId, input.organizationId, this.#config.mailDomain);
+    const address = organizationMailboxAddress(input.mailboxId, input.owner, this.#config.mailDomain);
     const [localPart, platformDomain] = splitAddress(address);
     const aliases = normalizeWorkspaceAliases(input.aliases, address);
     const session = await this.#session();
@@ -559,16 +572,16 @@ export class StalwartClient {
     const tenant = await this.#ensureNamedTenant(
       session.apiUrl,
       admin,
-      organizationTenantName(input.organizationId),
-      `Visca organization ${input.organizationId}`,
+      organizationTenantName(input.owner),
+      `Visca organization ${input.owner.organizationId} in tenant ${input.owner.tenantId}`,
     );
     const platform = await this.#ensureCastDomain(
       session.apiUrl,
       admin,
       platformDomain,
       tenant.id,
-      input.organizationId,
-      `Visca organization ${input.organizationId}`,
+      input.owner.organizationId,
+      `Visca organization ${input.owner.organizationId} in tenant ${input.owner.tenantId}`,
     );
     const aliasDomains = new Map<string, string>([[platformDomain, platform.id]]);
     for (const alias of aliases) {
@@ -609,22 +622,22 @@ export class StalwartClient {
     };
   }
 
-  async retireOrganizationMailbox(input: { organizationId: string; mailboxId: string }): Promise<RetiredCastMailbox> {
-    const address = organizationMailboxAddress(input.mailboxId, input.organizationId, this.#config.mailDomain);
+  async retireOrganizationMailbox(input: { owner: Owner; mailboxId: string }): Promise<RetiredCastMailbox> {
+    const address = organizationMailboxAddress(input.mailboxId, input.owner, this.#config.mailDomain);
     return this.#retireMailbox(
-      organizationTenantName(input.organizationId),
+      organizationTenantName(input.owner),
       address,
       `Retired organization mailbox ${input.mailboxId}`,
     );
   }
 
   async sendOrganizationMailbox(
-    input: MailboxSendContent & { organizationId: string; mailboxId: string },
+    input: MailboxSendContent & { owner: Owner; mailboxId: string },
   ): Promise<SentCastMailboxMessage> {
-    const { organizationId, mailboxId, ...content } = input;
+    const { owner, mailboxId, ...content } = input;
     return this.#sendFromMailbox({
-      tenantName: organizationTenantName(organizationId),
-      canonicalAddress: organizationMailboxAddress(mailboxId, organizationId, this.#config.mailDomain),
+      tenantName: organizationTenantName(owner),
+      canonicalAddress: organizationMailboxAddress(mailboxId, owner, this.#config.mailDomain),
       owner: 'Organization',
       mailbox: 'organization mailbox',
     }, content);

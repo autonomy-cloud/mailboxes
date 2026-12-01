@@ -3,8 +3,9 @@ import { describe, expect, it } from 'vitest';
 import { DomainUseService } from './domain-uses.js';
 import { FakeResolver, FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
 import { SendingPausedError } from './sending-provider.js';
-import { SystemMailService, systemMailSendSchema, TemplateLinkRefusedError } from './system-mail.js';
+import { OwnerIncompleteError, SystemMailService, systemMailSendSchema, TemplateLinkRefusedError } from './system-mail.js';
 import { renderTemplate } from './templates.js';
+import { ownerKey } from './hostnames.js';
 
 async function setup() {
   const store = new MemoryDomainUseStore();
@@ -32,13 +33,13 @@ async function setup() {
     log: (entry) => logs.push(entry),
   });
   await domainUses.provision({
-    use_id: 'use_1', organization_id: 'org_acme', hostname: 'send.acme.com', purpose: 'system_mail',
+    use_id: 'use_1', tenant_id: 'default', organization_id: 'org_acme', hostname: 'send.acme.com', purpose: 'system_mail',
   });
   return { store, provider, resolver, domainUses, mail, logs, advance: (ms: number) => { now += ms; } };
 }
 
-const code = (organization_id?: string) => systemMailSendSchema.parse({
-  ...(organization_id ? { organization_id } : {}),
+const code = (organization_id?: string, tenant_id = 'default') => systemMailSendSchema.parse({
+  ...(organization_id ? { tenant_id, organization_id } : {}),
   template: 'sign_in_code',
   to: 'Person@Example.com',
   variables: { code: 'AB12CD', expires_in_minutes: 10 },
@@ -61,10 +62,10 @@ describe('SystemMailService sender resolution', () => {
     const result = await mail.send('town', code('org_acme'));
     expect(result.sender).toEqual({ address: 'noreply@send.acme.com', kind: 'custom', hostname: 'send.acme.com' });
     expect(provider.sent.at(-1)).toMatchObject({
-      organizationId: 'org_acme',
+      owner: { tenantId: 'default', organizationId: 'org_acme' },
       from: { address: 'noreply@send.acme.com', name: 'Visca' },
       to: 'person@example.com',
-      tags: { product: 'town', template: 'sign_in_code', sender_kind: 'custom', organization: 'org_acme' },
+      tags: { product: 'town', template: 'sign_in_code', sender_kind: 'custom', tenant: 'default', organization: 'org_acme' },
     });
   });
 
@@ -79,7 +80,7 @@ describe('SystemMailService sender resolution', () => {
     expect((await mail.send('town', code('org_evil'))).sender.kind).toBe('platform');
     // ...and makes acme fall back too, because the two sources disagree.
     expect((await mail.send('town', code('org_acme'))).sender.kind).toBe('platform');
-    expect(await domainUses.organizationDomains('org_evil', 'system_mail')).toEqual([]);
+    expect(await domainUses.organizationDomains({ tenantId: 'default', organizationId: 'org_evil' }, 'system_mail')).toEqual([]);
   });
 
   it('falls back to the platform sender when the domain is degraded or the lookup fails', async () => {
@@ -97,14 +98,14 @@ describe('SystemMailService sender resolution', () => {
     const { mail, provider } = await setup();
     const result = await mail.send('cast', code());
     expect(result.sender).toEqual({ address: 'noreply@send.visca.ai', kind: 'platform' });
-    expect(provider.sent.at(-1)?.organizationId).toBeUndefined();
+    expect(provider.sent.at(-1)?.owner).toBeUndefined();
   });
 
   it('refuses a paused organization instead of moving it onto the platform reputation', async () => {
     const { mail, provider, resolver } = await setup();
     provider.verify('send.acme.com');
     resolver.activate('send.acme.com', 'org_acme', 'system_mail');
-    provider.paused.add('org_acme');
+    provider.paused.add(ownerKey({ tenantId: 'default', organizationId: 'org_acme' }));
     await expect(mail.send('town', code('org_acme'))).rejects.toBeInstanceOf(SendingPausedError);
     expect(provider.sent).toHaveLength(0);
   });
@@ -125,7 +126,8 @@ describe('SystemMailService sender resolution', () => {
 });
 
 describe('SystemMailService links', () => {
-  const invite = (organization_id: string, accept_url: string) => systemMailSendSchema.parse({
+  const invite = (organization_id: string, accept_url: string, tenant_id = 'default') => systemMailSendSchema.parse({
+    tenant_id,
     organization_id,
     template: 'invitation',
     to: 'new@example.com',
@@ -174,5 +176,52 @@ describe('templates', () => {
     expect(() => systemMailSendSchema.parse({
       template: 'sign_in_code', to: 'a@b.co', variables: {}, sender_name: 'Bank <x@y.z>',
     })).toThrow();
+  });
+});
+
+describe('system mail owners (contract v1.5)', () => {
+  it('never gives an organization id in another tenant the customer sender', async () => {
+    const { mail, provider, resolver } = await setup();
+    provider.verify('send.acme.com');
+    resolver.activate('send.acme.com', 'org_acme', 'system_mail');
+    expect((await mail.send('town', code('org_acme', 'enterprise1'))).sender.kind).toBe('platform');
+    expect((await mail.send('town', code('org_acme'))).sender.kind).toBe('custom');
+  });
+
+  it('treats a resolve answer without tenant_id, or for another tenant, as not active', async () => {
+    const { mail, provider, resolver } = await setup();
+    provider.verify('send.acme.com');
+    resolver.activate('send.acme.com', 'org_acme', 'system_mail', 'enterprise1');
+    expect((await mail.send('town', code('org_acme'))).sender.kind).toBe('platform');
+    mail.invalidate('send.acme.com');
+    const { tenant_id: _dropped, ...withoutTenant } = { ...resolver.entries.get('send.acme.com')! };
+    resolver.entries.set('send.acme.com', withoutTenant);
+    expect((await mail.send('town', code('org_acme'))).sender.kind).toBe('platform');
+  });
+
+  it('pauses per owner pair', async () => {
+    const { mail, provider, resolver } = await setup();
+    provider.verify('send.acme.com');
+    resolver.activate('send.acme.com', 'org_acme', 'system_mail');
+    provider.paused.add(ownerKey({ tenantId: 'enterprise1', organizationId: 'org_acme' }));
+    expect((await mail.send('town', code('org_acme'))).sender.kind).toBe('custom');
+  });
+
+  it('refuses half an owner', async () => {
+    const { mail } = await setup();
+    for (const owner of [{ organization_id: 'org_acme' }, { tenant_id: 'default' }]) {
+      await expect(mail.send('town', systemMailSendSchema.parse({
+        ...owner, template: 'sign_in_code', to: 'a@example.com', variables: { code: 'AB12', expires_in_minutes: 5 },
+      }))).rejects.toBeInstanceOf(OwnerIncompleteError);
+    }
+  });
+
+  it('allows links only to hostnames of the same owner pair', async () => {
+    const { mail, resolver } = await setup();
+    resolver.activate('town.acme.com', 'org_acme', 'web', 'enterprise1');
+    await expect(mail.send('town', systemMailSendSchema.parse({
+      tenant_id: 'default', organization_id: 'org_acme', template: 'invitation', to: 'n@example.com',
+      variables: { inviter_name: 'Ada', organization_name: 'Acme', accept_url: 'https://town.acme.com/i' },
+    }))).rejects.toBeInstanceOf(TemplateLinkRefusedError);
   });
 });

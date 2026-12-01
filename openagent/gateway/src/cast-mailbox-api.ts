@@ -95,6 +95,7 @@ export const castMailboxSendSchema = z.object({
 const organizationId = z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/u);
 
 export const organizationMailboxEnsureSchema = z.object({
+  tenant_id: organizationId,
   organization_id: organizationId,
   mailbox_id: immutableId,
   display_name: z.string().trim().min(1).max(256),
@@ -102,11 +103,13 @@ export const organizationMailboxEnsureSchema = z.object({
 }).strict();
 
 export const organizationMailboxRetireSchema = z.object({
+  tenant_id: organizationId,
   organization_id: organizationId,
   mailbox_id: immutableId,
 }).strict();
 
 export const organizationMailboxSendSchema = z.object({
+  tenant_id: organizationId,
   organization_id: organizationId,
   mailbox_id: immutableId,
   ...mailboxSendContentShape,

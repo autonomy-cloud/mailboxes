@@ -57,11 +57,16 @@ changes) remains an open decision; it needs mail to write that zone.
 
 ## State and isolation
 
+Every owner is an Identity tenant plus an organization in it (contract v1.5):
+`{tenant_id, organization_id}`. Organization ids are unique only inside a tenant, so
+every stored object, comparison, cache key and provider resource uses the pair;
+`organization` below always means the pair.
+
 The mail server's registry is the system of record; the gateway holds no state.
 
-- Organization → tenant `visca-org:<organization_id>`.
+- Owner → mail-server tenant `visca-org:<tenant_id>:<organization_id>`.
 - Use → tenant-owned `Domain` object named `H`, with `dkimManagement: Manual`
-  and a marker in its description (`use`, `org`, `purpose`, `state`).
+  and a marker in its description (`use`, `tenant`, `org`, `purpose`, `state`).
 - Key → tenant-owned `Dkim1RsaSha256` signature imported with its private key.
   The private key is handed to SES once at creation and never read back. If SES
   lost it (a failure between the two steps), the next call rotates to the next
@@ -82,8 +87,8 @@ client-credentials token for `DOMAIN_USES_JWT_AUDIENCE` carrying scope
 `mail:domain-uses`, or the shared `DOMAIN_USES_TOKEN` for local stacks):
 
 ```http
-POST   /internal/domain-uses            {use_id, organization_id, hostname, purpose}  → 201|200 {records}
-GET    /internal/domain-uses/{use_id}   → {…, state, sending: ready|pending|failed|disabled, records}
+POST   /internal/domain-uses            {use_id, tenant_id, organization_id, hostname, purpose}  → 201|200 {records}
+GET    /internal/domain-uses/{use_id}   → {use_id, tenant_id, organization_id, …, state, sending: ready|pending|failed|disabled, records}
 DELETE /internal/domain-uses/{use_id}   → 204 (idempotent)
 POST   /v1/domain-events                Visca-Signature-signed contract events → cache invalidation
 ```
@@ -93,17 +98,28 @@ also fixes which product is calling):
 
 ```http
 POST /v1/system-mail/send
-{ "organization_id": "org_…", "template": "sign_in_code" | "invitation" | "email_verification" | "password_reset",
+{ "tenant_id": "default", "organization_id": "org_…", "template": "sign_in_code" | "invitation" | "email_verification" | "password_reset",
   "to": "person@example.com", "variables": {…}, "sender_name"?: "Acme", "sender_hostname"?: "send.acme.com" }
 → 202 { "message_id": "…", "sender": { "address": "noreply@send.acme.com", "kind": "custom", "hostname": "send.acme.com" } }
 
-POST /v1/organization-mailboxes/ensure  {organization_id, mailbox_id, display_name, aliases[]}
-POST /v1/organization-mailboxes/retire  {organization_id, mailbox_id}
-POST /v1/organization-mailboxes/send    {organization_id, mailbox_id, from, to, cc, bcc, subject, text|html, messageId, …}
+POST /v1/organization-mailboxes/ensure  {tenant_id, organization_id, mailbox_id, display_name, aliases[]}
+POST /v1/organization-mailboxes/retire  {tenant_id, organization_id, mailbox_id}
+POST /v1/organization-mailboxes/send    {tenant_id, organization_id, mailbox_id, from, to, cc, bcc, subject, text|html, messageId, …}
 ```
 
+`tenant_id` and `organization_id` come together or not at all: system mail
+without either uses the platform sender; half an owner is 422 `owner_incomplete`.
+A `GET /hostnames` answer counts as active only when its `tenant_id`,
+`organization_id` and purpose all match; an answer without `tenant_id` never
+matches. SES tenants are named `<SES_TENANT_PREFIX><40 hex of sha256(tenant, organization)>`
+and tagged `visca:tenant` / `visca:organization`, so reputation, suppression and
+pausing are per pair. Service tokens (domain service and products) are always
+issued by the `default` Identity tenant.
+
 Organization mailboxes are the product-neutral form of Cast's agent mailboxes:
-permanent address `mbx-<mailbox>@org-<organization>.<OPENAGENT_MAIL_DOMAIN>`,
+permanent address `mbx-<mailbox>@org-<organization>-<tenant>.<OPENAGENT_MAIL_DOMAIN>`
+(both ids must be lowercase letters and digits so the label maps one-to-one;
+otherwise 422 `invalid_owner`),
 aliases only on that platform domain or on an `agents.<domain>` the organization
 owns here and the domain service resolves as active. Unlike the Cast path, it
 never creates a customer domain. An external send from a customer agent domain

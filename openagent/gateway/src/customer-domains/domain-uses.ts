@@ -1,7 +1,15 @@
 import { z } from 'zod';
 
 import { dkimSelector, generateDkimKey, selectorGeneration } from './dkim.js';
-import { customerDomainOf, isOpaqueId, MAIL_PURPOSES, normalizeHostname, type MailPurpose } from './hostnames.js';
+import {
+  customerDomainOf,
+  isOpaqueId,
+  MAIL_PURPOSES,
+  normalizeHostname,
+  sameOwner,
+  type MailPurpose,
+  type Owner,
+} from './hostnames.js';
 import { mailUseRecords, type DnsRecord } from './records.js';
 import { identityReady, type SendingProvider } from './sending-provider.js';
 import type { DomainUseStore, StoredMailDomain, StoredSignature, UseMarker } from './store.js';
@@ -11,6 +19,7 @@ const opaqueId = z.string().refine(isOpaqueId, 'must be 1-128 letters, digits, _
 
 export const domainUseRequestSchema = z.object({
   use_id: opaqueId,
+  tenant_id: opaqueId,
   organization_id: opaqueId,
   hostname: z.string().min(3).max(253),
   purpose: z.enum(MAIL_PURPOSES as [MailPurpose, ...MailPurpose[]]),
@@ -35,6 +44,7 @@ export class DomainUseConflictError extends Error {
 
 export type DomainUseStatus = {
   use_id: string;
+  tenant_id: string;
   organization_id: string;
   hostname: string;
   purpose: MailPurpose;
@@ -86,6 +96,7 @@ export class DomainUseService {
     }
     return {
       use_id: marker.useId,
+      tenant_id: marker.tenantId,
       organization_id: marker.organizationId,
       hostname: domain.hostname,
       purpose: marker.purpose,
@@ -101,7 +112,7 @@ export class DomainUseService {
     if (!domain?.marker || domain.marker.state === 'removed') return { removed: false };
     const marker = domain.marker;
     return this.#serialized(domain.hostname, async () => {
-      await this.#provider.removeIdentity(domain.hostname, marker.organizationId);
+      await this.#provider.removeIdentity(domain.hostname, marker);
       for (const signature of await this.#store.listSignatures(domain.id)) {
         await this.#store.deleteSignature(signature.id);
       }
@@ -115,33 +126,34 @@ export class DomainUseService {
    * Active, provider-verified mail domains of one organization. Used by the
    * sender resolution; a hostname must also be active at the domain service.
    */
-  async organizationDomains(organizationId: string, purpose: MailPurpose): Promise<StoredMailDomain[]> {
-    const tenantId = await this.#store.findOrganizationTenant(organizationId);
+  async organizationDomains(owner: Owner, purpose: MailPurpose): Promise<StoredMailDomain[]> {
+    const tenantId = await this.#store.findOrganizationTenant(owner);
     if (!tenantId) return [];
     return (await this.#store.listOrganizationDomains(tenantId)).filter((domain) =>
       domain.enabled &&
       domain.marker?.state === 'active' &&
-      domain.marker.organizationId === organizationId &&
+      sameOwner(domain.marker, owner) &&
       domain.marker.purpose === purpose);
   }
 
   async #provision(request: DomainUseRequest): Promise<{ records: DnsRecord[]; created: boolean }> {
+    const owner: Owner = { tenantId: request.tenant_id, organizationId: request.organization_id };
     const marker: UseMarker = {
       useId: request.use_id,
-      organizationId: request.organization_id,
+      ...owner,
       purpose: request.purpose,
       state: 'active',
     };
     const byUse = await this.#store.findDomainByUseId(request.use_id);
     if (byUse?.marker && (
       byUse.hostname !== request.hostname ||
-      byUse.marker.organizationId !== request.organization_id ||
+      !sameOwner(byUse.marker, owner) ||
       byUse.marker.purpose !== request.purpose
     )) {
-      throw new DomainUseConflictError('use_conflict', 'use_id is already bound to another hostname, organization or purpose');
+      throw new DomainUseConflictError('use_conflict', 'use_id is already bound to another hostname, owner or purpose');
     }
 
-    const tenantId = await this.#store.ensureOrganizationTenant(request.organization_id);
+    const tenantId = await this.#store.ensureOrganizationTenant(owner);
     let domain = await this.#store.findDomainByHostname(request.hostname);
     let created = false;
     if (domain) {
@@ -173,7 +185,7 @@ export class DomainUseService {
     if (
       domain.tenantId !== tenantId ||
       !domain.marker ||
-      domain.marker.organizationId !== request.organization_id ||
+      !sameOwner(domain.marker, { tenantId: request.tenant_id, organizationId: request.organization_id }) ||
       domain.marker.purpose !== request.purpose
     ) {
       throw new DomainUseConflictError('hostname_owned_elsewhere', 'hostname is already in use');
@@ -200,7 +212,7 @@ export class DomainUseService {
     if (current) {
       const outcome = await this.#provider.ensureIdentity({
         hostname: domain.hostname,
-        organizationId: request.organization_id,
+        owner: { tenantId: request.tenant_id, organizationId: request.organization_id },
         selector: current.selector,
         mailFromHostname,
       });
@@ -219,7 +231,7 @@ export class DomainUseService {
     });
     const outcome = await this.#provider.ensureIdentity({
       hostname: domain.hostname,
-      organizationId: request.organization_id,
+      owner: { tenantId: request.tenant_id, organizationId: request.organization_id },
       selector: signature.selector,
       key: { privateKeyPkcs8Base64: key.privateKeyPkcs8Base64 },
       mailFromHostname,

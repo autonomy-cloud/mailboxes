@@ -2,7 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { GatewayConfig } from './config.js';
 import { parseExternalRecipientAllowlist } from './config.js';
-import { ExternalMailRefusedError, MailboxAliasRefusedError, StalwartClient } from './stalwart-client.js';
+import {
+  ExternalMailRefusedError,
+  InvalidMailboxOwnerError,
+  MailboxAliasRefusedError,
+  organizationMailboxAddress,
+  StalwartClient,
+} from './stalwart-client.js';
 
 const config: GatewayConfig = {
   port: 6402,
@@ -766,11 +772,11 @@ describe('StalwartClient Cast-native provisioning', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify(session)))
       .mockResolvedValueOnce(registryResponse('x:Tenant/query', { ids: ['tenant-1', 'tenant-2'] }))
       .mockResolvedValueOnce(registryResponse('x:Tenant/get', {
-        list: [{ id: 'tenant-1', name: 'visca-org:org_acme' }, { id: 'tenant-2', name: 'visca-org:org_other' }],
+        list: [{ id: 'tenant-1', name: 'visca-org:default:orgacme' }, { id: 'tenant-2', name: 'visca-org:default:orgother' }],
       }))
       .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-p'] }))
       .mockResolvedValueOnce(registryResponse('x:Domain/get', {
-        list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme.agents.openagent.md' }],
+        list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme-default.agents.openagent.md' }],
       }))
       .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-x'] }))
       .mockResolvedValueOnce(registryResponse('x:Domain/get', {
@@ -779,7 +785,7 @@ describe('StalwartClient Cast-native provisioning', () => {
     const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
     const active: string[] = [];
     await expect(client.ensureOrganizationMailbox({
-      organizationId: 'org_acme',
+      owner: { tenantId: 'default', organizationId: 'orgacme' },
       mailboxId: 'sales-1',
       displayName: 'Sales',
       aliases: ['sales@agents.other.example'],
@@ -797,15 +803,15 @@ describe('StalwartClient Cast-native provisioning', () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify(session)))
       .mockResolvedValueOnce(registryResponse('x:Tenant/query', { ids: ['tenant-1'] }))
-      .mockResolvedValueOnce(registryResponse('x:Tenant/get', { list: [{ id: 'tenant-1', name: 'visca-org:org_acme' }] }))
+      .mockResolvedValueOnce(registryResponse('x:Tenant/get', { list: [{ id: 'tenant-1', name: 'visca-org:default:orgacme' }] }))
       .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-p'] }))
       .mockResolvedValueOnce(registryResponse('x:Domain/get', {
-        list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme.agents.openagent.md' }],
+        list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme-default.agents.openagent.md' }],
       }))
       .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
     const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
     await expect(client.ensureOrganizationMailbox({
-      organizationId: 'org_acme', mailboxId: 'sales-1', displayName: 'Sales', aliases: ['sales@agents.unclaimed.example'],
+      owner: { tenantId: 'default', organizationId: 'orgacme' }, mailboxId: 'sales-1', displayName: 'Sales', aliases: ['sales@agents.unclaimed.example'],
     }, async () => true)).rejects.toBeInstanceOf(MailboxAliasRefusedError);
     expect(fetchMock.mock.calls.every((call) => !String(call[1]?.body).includes('x:Domain/set'))).toBe(true);
   });
@@ -1175,5 +1181,25 @@ describe('StalwartClient Cast-native provisioning', () => {
       emailId: 'email-1',
     })).resolves.toBe('ignored');
     expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('organization mailbox addresses (contract v1.5)', () => {
+  it('give the same organization id in two tenants different addresses', () => {
+    const defaultOwner = organizationMailboxAddress('m1', { tenantId: 'default', organizationId: 'acme' }, 'agents.visca.ai');
+    const enterprise = organizationMailboxAddress('m1', { tenantId: 'ent1', organizationId: 'acme' }, 'agents.visca.ai');
+    expect(defaultOwner).toBe('mbx-m1@org-acme-default.agents.visca.ai');
+    expect(enterprise).toBe('mbx-m1@org-acme-ent1.agents.visca.ai');
+  });
+
+  it('refuse ids that would not map one-to-one onto a DNS label', () => {
+    for (const owner of [
+      { tenantId: 'default', organizationId: 'org_acme' },
+      { tenantId: 'de-fault', organizationId: 'acme' },
+      { tenantId: 'default', organizationId: 'Acme' },
+      { tenantId: 'default', organizationId: 'a'.repeat(60) },
+    ]) {
+      expect(() => organizationMailboxAddress('m1', owner, 'agents.visca.ai')).toThrow(InvalidMailboxOwnerError);
+    }
   });
 });

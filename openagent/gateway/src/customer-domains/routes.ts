@@ -8,13 +8,13 @@ import {
   organizationMailboxRetireSchema,
   organizationMailboxSendSchema,
 } from '../cast-mailbox-api.js';
-import { MailboxAliasRefusedError, type StalwartClient } from '../stalwart-client.js';
+import { InvalidMailboxOwnerError, MailboxAliasRefusedError, type StalwartClient } from '../stalwart-client.js';
 import { parseDomainEvent, verifyDomainEventSignature } from './domain-service-client.js';
 import { domainUseRequestSchema, DomainUseConflictError } from './domain-uses.js';
 import { HostnameRefusedError, isOpaqueId } from './hostnames.js';
 import type { CustomerDomains } from './index.js';
 import { SendingPausedError } from './sending-provider.js';
-import { systemMailSendSchema, TemplateLinkRefusedError } from './system-mail.js';
+import { OwnerIncompleteError, systemMailSendSchema, TemplateLinkRefusedError } from './system-mail.js';
 import type { Product } from './templates.js';
 
 type OrganizationMailboxes = Pick<
@@ -60,6 +60,7 @@ export function customerDomainRoutes(input: {
         level: 'info',
         event: 'domain_use.provisioned',
         useId: body.use_id,
+        tenantId: body.tenant_id,
         organizationId: body.organization_id,
         hostname: body.hostname,
         purpose: body.purpose,
@@ -131,6 +132,7 @@ export function customerDomainRoutes(input: {
         event: 'system_mail.sent',
         product,
         template: body.template,
+        tenantId: body.tenant_id,
         organizationId: body.organization_id,
         senderKind: result.sender.kind,
         senderHostname: result.sender.hostname,
@@ -142,12 +144,13 @@ export function customerDomainRoutes(input: {
     if (url.pathname === '/v1/organization-mailboxes/ensure' && request.method === 'POST') {
       if (!authorizeProduct(request, response)) return true;
       const body = organizationMailboxEnsureSchema.parse(await readJson(request));
+      const owner = { tenantId: body.tenant_id, organizationId: body.organization_id };
       const mailbox = await mailboxes.ensureOrganizationMailbox({
-        organizationId: body.organization_id,
+        owner,
         mailboxId: body.mailbox_id,
         displayName: body.display_name,
         aliases: body.aliases,
-      }, (hostname) => customerDomains.agentDomainActive(body.organization_id, hostname));
+      }, (hostname) => customerDomains.agentDomainActive(owner, hostname));
       json(response, mailbox.created ? 201 : 200, mailbox);
       return true;
     }
@@ -155,16 +158,20 @@ export function customerDomainRoutes(input: {
       if (!authorizeProduct(request, response)) return true;
       const body = organizationMailboxRetireSchema.parse(await readJson(request));
       json(response, 200, await mailboxes.retireOrganizationMailbox({
-        organizationId: body.organization_id,
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
         mailboxId: body.mailbox_id,
       }));
       return true;
     }
     if (url.pathname === '/v1/organization-mailboxes/send' && request.method === 'POST') {
       if (!authorizeProduct(request, response)) return true;
-      const { organization_id: organizationId, mailbox_id: mailboxId, ...content } =
+      const { tenant_id: tenantId, organization_id: organizationId, mailbox_id: mailboxId, ...content } =
         organizationMailboxSendSchema.parse(await readJson(request, 16 * 1024 * 1024));
-      json(response, 202, await mailboxes.sendOrganizationMailbox({ organizationId, mailboxId, ...content }));
+      json(response, 202, await mailboxes.sendOrganizationMailbox({
+        owner: { tenantId, organizationId },
+        mailboxId,
+        ...content,
+      }));
       return true;
     }
     return false;
@@ -217,6 +224,8 @@ function mapError(error: unknown): { status: number; code: string; message: stri
     return { status: 409, code: 'organization_sending_paused', message: error.message };
   }
   if (error instanceof TemplateLinkRefusedError) return { status: 422, code: 'link_not_allowed', message: error.message };
+  if (error instanceof OwnerIncompleteError) return { status: 422, code: 'owner_incomplete', message: error.message };
+  if (error instanceof InvalidMailboxOwnerError) return { status: 422, code: 'invalid_owner', message: error.message };
   if (error instanceof MailboxAliasRefusedError) return { status: 409, code: 'alias_domain_not_active', message: error.message };
   return undefined;
 }

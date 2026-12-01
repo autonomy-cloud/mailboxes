@@ -1,7 +1,7 @@
 import { createPrivateKey, createPublicKey, createSign, createVerify } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
-import { DomainUseConflictError, DomainUseService } from './domain-uses.js';
+import { DomainUseConflictError, DomainUseService, domainUseRequestSchema } from './domain-uses.js';
 import { FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
 import { HostnameRefusedError } from './hostnames.js';
 
@@ -19,8 +19,9 @@ function setup() {
   return { store, provider, service };
 }
 
-const acmeSystem = { use_id: 'use_1', organization_id: 'org_acme', hostname: 'send.acme.com', purpose: 'system_mail' as const };
-const acmeAgents = { use_id: 'use_2', organization_id: 'org_acme', hostname: 'agents.acme.com', purpose: 'agent_mail' as const };
+const acme = { tenantId: 'default', organizationId: 'org_acme' };
+const acmeSystem = { use_id: 'use_1', tenant_id: 'default', organization_id: 'org_acme', hostname: 'send.acme.com', purpose: 'system_mail' as const };
+const acmeAgents = { use_id: 'use_2', tenant_id: 'default', organization_id: 'org_acme', hostname: 'agents.acme.com', purpose: 'agent_mail' as const };
 
 describe('DomainUseService.provision', () => {
   it('returns the system_mail records with our DKIM key and no MX on the sending host', async () => {
@@ -42,7 +43,7 @@ describe('DomainUseService.provision', () => {
 
     // The published key verifies signatures made with the key the mail server and provider hold.
     const stored = [...store.signatures.values()][0];
-    expect(stored?.tenantId).toBe(await store.findOrganizationTenant('org_acme'));
+    expect(stored?.tenantId).toBe(await store.findOrganizationTenant(acme));
     const signer = createSign('sha256').update('message');
     const signature = signer.sign(createPrivateKey(stored?.privateKeyPkcs1Pem ?? ''));
     const published = dkim?.value.match(/p=(.+)$/u)?.[1] ?? '';
@@ -55,7 +56,7 @@ describe('DomainUseService.provision', () => {
     });
     expect(createPublicKey(providerKey).export({ type: 'spki', format: 'der' }).toString('base64')).toBe(published);
     expect(provider.identities.get('send.acme.com')).toMatchObject({
-      organizationId: 'org_acme',
+      owner: acme,
       selector: 'visca1',
       mailFrom: 'bounce.send.acme.com',
     });
@@ -89,7 +90,7 @@ describe('DomainUseService.provision', () => {
   it('refuses a hostname another organization owns', async () => {
     const { service } = setup();
     await service.provision(acmeSystem);
-    await expect(service.provision({ ...acmeSystem, use_id: 'use_evil', organization_id: 'org_evil' }))
+    await expect(service.provision({ ...acmeSystem, use_id: 'use_evil', tenant_id: 'default', organization_id: 'org_evil' }))
       .rejects.toMatchObject({ code: 'hostname_owned_elsewhere' });
   });
 
@@ -97,7 +98,7 @@ describe('DomainUseService.provision', () => {
     const { service, provider } = setup();
     await service.provision(acmeSystem);
     await service.remove('use_1');
-    await expect(service.provision({ ...acmeSystem, use_id: 'use_evil', organization_id: 'org_evil' }))
+    await expect(service.provision({ ...acmeSystem, use_id: 'use_evil', tenant_id: 'default', organization_id: 'org_evil' }))
       .rejects.toBeInstanceOf(DomainUseConflictError);
     expect(provider.identities.has('send.acme.com')).toBe(false);
 
@@ -119,7 +120,7 @@ describe('DomainUseService.provision', () => {
     await service.provision(acmeSystem);
     await expect(service.provision({ ...acmeSystem, hostname: 'send.other.com' }))
       .rejects.toMatchObject({ code: 'use_conflict' });
-    await expect(service.provision({ ...acmeSystem, organization_id: 'org_other' }))
+    await expect(service.provision({ ...acmeSystem, tenant_id: 'default', organization_id: 'org_other' }))
       .rejects.toMatchObject({ code: 'use_conflict' });
   });
 
@@ -141,7 +142,7 @@ describe('DomainUseService.provision', () => {
     ['send.acme..com', 'system_mail'],
   ] as const)('refuses %s for %s', async (hostname, purpose) => {
     const { service } = setup();
-    await expect(service.provision({ use_id: 'u', organization_id: 'o', hostname, purpose }))
+    await expect(service.provision({ use_id: 'u', tenant_id: 'default', organization_id: 'o', hostname, purpose }))
       .rejects.toBeInstanceOf(HostnameRefusedError);
   });
 
@@ -176,7 +177,7 @@ describe('DomainUseService.status and remove', () => {
     provider.verify('send.acme.com');
     expect(await service.status('use_1')).toMatchObject({
       use_id: 'use_1',
-      organization_id: 'org_acme',
+      tenant_id: 'default', organization_id: 'org_acme',
       state: 'active',
       sending: 'ready',
     });
@@ -199,11 +200,45 @@ describe('DomainUseService.status and remove', () => {
     const { service } = setup();
     await service.provision(acmeSystem);
     await service.provision(acmeAgents);
-    await service.provision({ use_id: 'use_b', organization_id: 'org_b', hostname: 'send.b.com', purpose: 'system_mail' });
-    expect((await service.organizationDomains('org_acme', 'system_mail')).map((domain) => domain.hostname))
+    await service.provision({ use_id: 'use_b', tenant_id: 'default', organization_id: 'org_b', hostname: 'send.b.com', purpose: 'system_mail' });
+    expect((await service.organizationDomains({ tenantId: 'default', organizationId: 'org_acme' }, 'system_mail')).map((domain) => domain.hostname))
       .toEqual(['send.acme.com']);
     await service.remove('use_1');
-    expect(await service.organizationDomains('org_acme', 'system_mail')).toEqual([]);
-    expect(await service.organizationDomains('org_none', 'system_mail')).toEqual([]);
+    expect(await service.organizationDomains({ tenantId: 'default', organizationId: 'org_acme' }, 'system_mail')).toEqual([]);
+    expect(await service.organizationDomains({ tenantId: 'default', organizationId: 'org_none' }, 'system_mail')).toEqual([]);
+  });
+});
+
+describe('owners are tenant + organization (contract v1.5)', () => {
+  const enterprise = { tenantId: 'enterprise1', organizationId: 'org_acme' };
+
+  it('never lets the same organization id in another tenant take a hostname or a use', async () => {
+    const { service } = setup();
+    await service.provision(acmeSystem);
+    await expect(service.provision({ ...acmeSystem, use_id: 'use_b', tenant_id: 'enterprise1' }))
+      .rejects.toMatchObject({ code: 'hostname_owned_elsewhere' });
+    await expect(service.provision({ ...acmeSystem, tenant_id: 'enterprise1' }))
+      .rejects.toMatchObject({ code: 'use_conflict' });
+    await service.remove('use_1');
+    await expect(service.provision({ ...acmeSystem, use_id: 'use_c', tenant_id: 'enterprise1' }))
+      .rejects.toMatchObject({ code: 'hostname_owned_elsewhere' });
+  });
+
+  it('keeps each tenant\'s organization in its own mail-server tenant', async () => {
+    const { service, store } = setup();
+    await service.provision(acmeSystem);
+    await service.provision({ ...acmeSystem, use_id: 'use_e', tenant_id: 'enterprise1', hostname: 'send.acme-corp.com' });
+    expect(await store.findOrganizationTenant(enterprise)).not.toBe(await store.findOrganizationTenant(acme));
+    expect((await service.organizationDomains(acme, 'system_mail')).map((domain) => domain.hostname))
+      .toEqual(['send.acme.com']);
+    expect((await service.organizationDomains(enterprise, 'system_mail')).map((domain) => domain.hostname))
+      .toEqual(['send.acme-corp.com']);
+    expect(await service.status('use_e')).toMatchObject({ tenant_id: 'enterprise1', organization_id: 'org_acme' });
+  });
+
+  it('requires tenant_id in the records provider request', () => {
+    expect(() => domainUseRequestSchema.parse({
+      use_id: 'u', organization_id: 'o', hostname: 'send.acme.com', purpose: 'system_mail',
+    })).toThrow();
   });
 });

@@ -1,8 +1,8 @@
 import { z } from 'zod';
 
-import type { HostnameResolver } from './domain-service-client.js';
+import { resolvesActiveFor, type HostnameResolver } from './domain-service-client.js';
 import type { DomainUseService } from './domain-uses.js';
-import { isOpaqueId } from './hostnames.js';
+import { isOpaqueId, ownerKey, type Owner } from './hostnames.js';
 import { identityReady, SendingPausedError, type SendingProvider } from './sending-provider.js';
 import { renderTemplate, TEMPLATE_NAMES, type Product, type TemplateName } from './templates.js';
 
@@ -12,6 +12,7 @@ const emailAddress = z.string().trim().toLowerCase().max(254).refine(
 );
 
 export const systemMailSendSchema = z.object({
+  tenant_id: z.string().refine(isOpaqueId, 'invalid tenant_id').optional(),
   organization_id: z.string().refine(isOpaqueId, 'invalid organization_id').optional(),
   template: z.enum(TEMPLATE_NAMES as [TemplateName, ...TemplateName[]]),
   to: emailAddress,
@@ -38,6 +39,18 @@ export type SystemMailResult = {
 };
 
 export class TemplateLinkRefusedError extends Error {}
+
+/** `tenant_id` and `organization_id` are given together or not at all (contract v1.5). */
+export class OwnerIncompleteError extends Error {}
+
+export function requestOwner(request: { tenant_id?: string | undefined; organization_id?: string | undefined }): Owner | undefined {
+  if (Boolean(request.tenant_id) !== Boolean(request.organization_id)) {
+    throw new OwnerIncompleteError('tenant_id and organization_id must be given together');
+  }
+  return request.tenant_id && request.organization_id
+    ? { tenantId: request.tenant_id, organizationId: request.organization_id }
+    : undefined;
+}
 
 type Cached<T> = { value: T; expiresAt: number };
 
@@ -81,15 +94,14 @@ export class SystemMailService {
   }
 
   async send(product: Product, request: SystemMailSendRequest): Promise<SystemMailResult> {
+    const owner = requestOwner(request);
     const rendered = renderTemplate(request.template, product, request.variables);
-    const sender = request.organization_id
-      ? await this.#customSender(request.organization_id, request.sender_hostname)
-      : undefined;
-    await this.#assertLinksAllowed(rendered.links, request.organization_id);
+    const sender = owner ? await this.#customSender(owner, request.sender_hostname) : undefined;
+    await this.#assertLinksAllowed(rendered.links, owner);
 
-    if (sender && request.organization_id) {
-      if (await this.#cached(this.#paused, request.organization_id, 60_000, 60_000,
-        () => this.#provider.organizationSendingPaused(request.organization_id as string))) {
+    if (sender && owner) {
+      if (await this.#cached(this.#paused, ownerKey(owner), 60_000, 60_000,
+        () => this.#provider.organizationSendingPaused(owner))) {
         throw new SendingPausedError('Sending for this organization is paused');
       }
     }
@@ -97,7 +109,7 @@ export class SystemMailService {
       ? { address: `${this.#settings.localPart}@${sender}`, name: request.sender_name ?? this.#settings.platformFromName }
       : { address: this.#settings.platformFromAddress, name: request.sender_name ?? this.#settings.platformFromName };
     const { providerMessageId } = await this.#provider.send({
-      ...(sender && request.organization_id ? { organizationId: request.organization_id } : {}),
+      ...(sender && owner ? { owner } : {}),
       from,
       to: request.to,
       subject: rendered.subject,
@@ -107,7 +119,7 @@ export class SystemMailService {
         product,
         template: request.template,
         sender_kind: sender ? 'custom' : 'platform',
-        ...(request.organization_id ? { organization: request.organization_id } : {}),
+        ...(owner ? { tenant: owner.tenantId, organization: owner.organizationId } : {}),
       },
     });
     return {
@@ -124,18 +136,13 @@ export class SystemMailService {
     this.#resolver.invalidate(hostname);
   }
 
-  async #customSender(organizationId: string, preferred: string | undefined): Promise<string | undefined> {
+  async #customSender(owner: Owner, preferred: string | undefined): Promise<string | undefined> {
     try {
-      const domains = (await this.#domainUses.organizationDomains(organizationId, 'system_mail'))
+      const domains = (await this.#domainUses.organizationDomains(owner, 'system_mail'))
         .map((domain) => domain.hostname)
         .sort((left, right) => (left === preferred ? -1 : right === preferred ? 1 : left.localeCompare(right)));
       for (const hostname of domains) {
-        const resolved = await this.#resolver.resolve(hostname);
-        if (
-          !resolved || resolved.organization_id !== organizationId ||
-          resolved.purpose !== 'system_mail' || resolved.kind !== 'custom' ||
-          (resolved.status !== 'active')
-        ) continue;
+        if (!resolvesActiveFor(await this.#resolver.resolve(hostname), owner, 'system_mail')) continue;
         const ready = await this.#cached(this.#identityReady, hostname, 5 * 60_000, 60_000,
           async () => identityReady(await this.#provider.identityStatus(hostname)));
         if (ready) return hostname;
@@ -144,14 +151,15 @@ export class SystemMailService {
       this.#log({
         level: 'warn',
         event: 'system_mail.sender_resolution_failed',
-        organizationId,
+        tenantId: owner.tenantId,
+        organizationId: owner.organizationId,
         message: error instanceof Error ? error.message : 'unknown error',
       });
     }
     return undefined;
   }
 
-  async #assertLinksAllowed(links: string[], organizationId: string | undefined): Promise<void> {
+  async #assertLinksAllowed(links: string[], owner: Owner | undefined): Promise<void> {
     for (const link of links) {
       const host = new URL(link).hostname.toLowerCase();
       if (this.#settings.platformLinkSuffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) continue;
@@ -162,7 +170,10 @@ export class SystemMailService {
       } catch {
         resolved = undefined;
       }
-      if (organizationId && resolved?.organization_id === organizationId && resolved.status === 'active') continue;
+      if (
+        owner && resolved && resolved.tenant_id === owner.tenantId &&
+        resolved.organization_id === owner.organizationId && resolved.status === 'active'
+      ) continue;
       throw new TemplateLinkRefusedError('Template links must point to a Visca or organization hostname');
     }
   }
