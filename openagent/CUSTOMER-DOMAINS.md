@@ -1,0 +1,174 @@
+# Customer-domain mail
+
+Every Visca organization can send and receive mail on its own domain without
+manual steps. The domain service (shared contract:
+`customer-domains-contract.md`, "Records providers") owns domains and
+verification; this gateway owns the mail side:
+
+- `agent_mail` on `agents.<domain>`: agent mailboxes, received by our mail server.
+- `system_mail` on `send.<domain>`: invites, sign-in codes and other product
+  mail, sent as `noreply@send.<domain>`.
+
+Nothing touches the customer's apex or its MX.
+
+## Sending path: decision
+
+**Amazon SES (API v2) signs and sends, with our own DKIM key per use, one SES
+tenant per Visca organization.** Our mail server keeps receiving agent mail and
+keeps signing agent mail itself.
+
+| Option | Why not / why |
+|---|---|
+| Our mail server delivers straight to recipients' MX | Rejected. The cluster's egress addresses carry no sending reputation, cloud providers commonly block outbound port 25, every customer would share our IPs' reputation, and we would have to run feedback loops, bounce processing and IP warm-up ourselves. |
+| Current relay (Cloudflare Email Sending) | Rejected for customer domains. It has no onboarding API and only sends for zones on our own account (see Cast's `CUSTOM_EMAIL_DOMAIN.md`), so it cannot serve arbitrary customer domains. It stays as the agents' platform relay until the relay route is switched. |
+| Amazon SES with provider-generated keys (Easy DKIM) | Rejected: three provider CNAMEs per domain tie every customer's DNS to SES forever; moving providers would need every customer to change DNS again. |
+| **Amazon SES with our key (BYODKIM) + custom MAIL FROM + tenants** | Chosen. Full API for identities, so any domain on any DNS host works. We generate and hold the key, so the TXT record customers publish is provider-neutral and the same key signs on our own mail server. SES tenants give each organization its own reputation metrics, its own suppression list (`SuppressionScope: TENANT`) and automatic pausing, so one customer cannot damage another's or the platform's sending. Bounces and complaints are handled by SES (suppression) and arrive as configuration-set events. Town already sends through SES v2. Cost is per message with no per-domain fee. |
+
+Deliverability: DKIM `d=send.<domain>` (strict alignment), envelope sender
+`bounce.send.<domain>` (SPF, relaxed alignment), DMARC on the sending host, a
+template-only content model (products cannot send free-form mail as a customer
+domain), and links limited to Visca hosts and the organization's own active
+hostnames.
+
+Fallback: whenever an organization's sending host is not provisioned here, not
+`active` at the domain service for that same organization, or not fully
+verified by SES (identity, DKIM and MAIL FROM all `SUCCESS`), mail goes from the
+platform sender `SYSTEM_MAIL_PLATFORM_FROM`. A lookup failure also falls back;
+it can delay branding, never spoof. An organization that SES paused for
+reputation is refused (`409 organization_sending_paused`), never moved onto the
+platform's reputation.
+
+## Records
+
+`POST /internal/domain-uses` returns, for hostname `H` and selector `visca<n>`:
+
+| Type | Name | Value | Purpose |
+|---|---|---|---|
+| MX 10 | `H` | `STALWART_MAIL_HOST` | agent_mail only (receiving) |
+| TXT | `H` | `v=spf1 include:amazonses.com -all` | both |
+| TXT | `visca<n>._domainkey.H` | `v=DKIM1; k=rsa; h=sha256; p=…` | both; our 2048-bit key |
+| TXT | `_dmarc.H` | `v=DMARC1; p=reject` (system) / `p=quarantine` (agent)`; adkim=s; aspf=r[; rua=…]` | both |
+| MX 10 | `bounce.H` | `feedback-smtp.<region>.amazonses.com` | both; custom MAIL FROM |
+| TXT | `bounce.H` | `v=spf1 include:amazonses.com -all` | both |
+
+Domain Connect: the domain service's one-click templates match this TXT/MX set.
+Delegating DKIM by CNAME into a mail-owned zone (rotation without customer DNS
+changes) remains an open decision; it needs mail to write that zone.
+
+## State and isolation
+
+Every owner is an Identity tenant plus an organization in it (contract v1.5):
+`{tenant_id, organization_id}`. Organization ids are unique only inside a tenant, so
+every stored object, comparison, cache key and provider resource uses the pair;
+`organization` below always means the pair.
+
+The mail server's registry is the system of record; the gateway holds no state.
+
+- Owner → mail-server tenant `visca-org:<tenant_id>:<organization_id>`.
+- Use → tenant-owned `Domain` object named `H`, with `dkimManagement: Manual`
+  and a marker in its description (`use`, `tenant`, `org`, `purpose`, `state`).
+- Key → tenant-owned `Dkim1RsaSha256` signature imported with its private key.
+  The private key is handed to SES once at creation and never read back. If SES
+  lost it (a failure between the two steps), the next call rotates to the next
+  selector instead.
+- A hostname belongs to one organization forever: `DELETE` removes the SES
+  identity and keys and leaves a disabled tombstone in that tenant. Another
+  organization, a Cast workspace domain or any unmarked domain is never adopted
+  (`409 hostname_owned_elsewhere`). A use id is bound to one
+  (organization, hostname, purpose) (`409 use_conflict`). Hostnames must be the
+  derived name of their purpose and never under `PLATFORM_DOMAINS` (`422`).
+- One provisioning flow per hostname at a time within a gateway process. The
+  domain service must not call one use id concurrently from several workers.
+
+## APIs
+
+Records provider (domain service; `Authorization: Bearer` with a Visca Identity
+client-credentials token for `DOMAIN_USES_JWT_AUDIENCE` carrying scope
+`mail:domain-uses`, or the shared `DOMAIN_USES_TOKEN` for local stacks):
+
+```http
+POST   /internal/domain-uses            {use_id, tenant_id, organization_id, hostname, purpose}  → 201|200 {records}
+GET    /internal/domain-uses/{use_id}   → {use_id, tenant_id, organization_id, …, state, sending: ready|pending|failed|disabled, records}
+DELETE /internal/domain-uses/{use_id}   → 204 (idempotent)
+POST   /v1/domain-events                Visca-Signature-signed contract events → cache invalidation
+```
+
+Products (`Authorization: Bearer <token>` from `PRODUCT_SERVICE_TOKENS`, which
+also fixes which product is calling):
+
+```http
+POST /v1/system-mail/send
+{ "tenant_id": "default", "organization_id": "org_…", "template": "sign_in_code" | "invitation" | "email_verification" | "password_reset",
+  "to": "person@example.com", "variables": {…}, "sender_name"?: "Acme", "sender_hostname"?: "send.acme.com" }
+→ 202 { "message_id": "…", "sender": { "address": "noreply@send.acme.com", "kind": "custom", "hostname": "send.acme.com" } }
+
+POST /v1/organization-mailboxes/ensure  {tenant_id, organization_id, mailbox_id, display_name, aliases[]}
+POST /v1/organization-mailboxes/retire  {tenant_id, organization_id, mailbox_id}
+POST /v1/organization-mailboxes/send    {tenant_id, organization_id, mailbox_id, from, to, cc, bcc, subject, text|html, messageId, …}
+```
+
+`tenant_id` and `organization_id` come together or not at all: system mail
+without either uses the platform sender; half an owner is 422 `owner_incomplete`.
+A `GET /hostnames` answer counts as active only when its `tenant_id`,
+`organization_id` and purpose all match; an answer without `tenant_id` never
+matches. SES tenants are named `<SES_TENANT_PREFIX><40 hex of sha256(tenant, organization)>`
+and tagged `visca:tenant` / `visca:organization`, so reputation, suppression and
+pausing are per pair. Service tokens (domain service and products) are always
+issued by the `default` Identity tenant.
+
+Organization mailboxes are the product-neutral form of Cast's agent mailboxes:
+permanent address `mbx-<mailbox>@org-<organization>-<tenant>.<OPENAGENT_MAIL_DOMAIN>`
+(both ids must be lowercase letters and digits so the label maps one-to-one;
+otherwise 422 `invalid_owner`),
+aliases only on that platform domain or on an `agents.<domain>` the organization
+owns here and the domain service resolves as active. Unlike the Cast path, it
+never creates a customer domain. An external send from a customer agent domain
+is admitted only for the owning organization's tenant, once that domain is
+active and verified by SES; every other external-mail rule is unchanged.
+
+## Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `DOMAIN_USES_JWT_ISSUER`, `DOMAIN_USES_JWT_AUDIENCE` (+ `_JWKS_URL` default `<issuer>/jwks`, `_SCOPE` default `mail:domain-uses`, `_CLIENT_ID` to pin the caller) | unset | domain service tokens (ES256/ES384/RS256) |
+| `DOMAIN_USES_TOKEN` | unset | shared bearer alternative; with neither set the records provider answers 503 |
+| `DOMAIN_EVENTS_WEBHOOK_SECRET` | unset (503) | contract event signing secret(s), comma-separated; any one verifies, so a rotation adds the new secret here first |
+| `PRODUCT_SERVICE_TOKENS` | empty (503) | `town=<token> cast=<token>`, each ≥ 32 chars |
+| `SYSTEM_MAIL_PROVIDER` | `disabled` | `ses` needs `SES_REGION`, `SES_ACCOUNT_ID`, `SES_CONFIGURATION_SET` |
+| `SES_TENANT_PREFIX` | `visca-org-` | SES tenant per organization |
+| `SYSTEM_MAIL_PLATFORM_FROM` / `_FROM_NAME` | `noreply@send.visca.ai` / `Visca` | fallback sender; must be under `PLATFORM_DOMAINS` |
+| `SYSTEM_MAIL_LOCAL_PART` | `noreply` | customer sender local part |
+| `MAIL_DKIM_SELECTOR_PREFIX` / `MAIL_FROM_LABEL` | `visca` / `bounce` | |
+| `MAIL_DMARC_REPORT_ADDRESS` | unset | adds `rua=mailto:` |
+| `PLATFORM_DOMAINS` | `visca.ai` (+ `OPENAGENT_MAIL_DOMAIN`) | never customer domains |
+| `DOMAIN_SERVICE_URL`, `DOMAIN_SERVICE_TOKEN_URL`, `DOMAIN_SERVICE_CLIENT_ID`, `DOMAIN_SERVICE_CLIENT_SECRET`, `DOMAIN_SERVICE_RESOURCE` | unset | `GET /hostnames/{h}` with scope `domains:resolve`; unset means no customer domain is ever active |
+
+Agreed values with the domain service: `DOMAIN_USES_JWT_AUDIENCE` =
+`https://mail.visca.ai/internal` (Stage `https://mail.stage.visca.ai/internal`),
+equal to its `DOMAINS_MAIL_RESOURCE`; scope `mail:domain-uses`. `DOMAIN_SERVICE_URL`
+= `http://domains.lrai-domains.svc:8080/v1` with `DOMAIN_SERVICE_RESOURCE` =
+`https://api.visca.ai` on Release; on Stage `http://domains.lrai-domains-stage.svc:8080/v1`
+with `https://api.stage.visca.ai` (Stage accepts only Stage-resource tokens). Its webhook endpoint for mail is
+`{mail}/v1/domain-events`, purposes `agent_mail` and `system_mail`, secret
+`DOMAIN_EVENTS_WEBHOOK_SECRET`. The domain service's Domain Connect templates carry
+this exact TXT/MX record set.
+
+AWS credentials come from the SDK's default chain (for the Azure cluster: web
+identity federation, `AWS_ROLE_ARN` + `AWS_WEB_IDENTITY_TOKEN_FILE`). SES must
+be in the project's selected Region.
+
+## Product call sites (not changed here)
+
+- Town: `crates/notification/src/outbound/email.rs` (`EmailAdapter`, fixed
+  `env::SENDER_ADDRESS`, wired in `services/notification_service/src/main.rs`),
+  `crates/ses_client/src/send_email.rs`, and the authentication service's
+  `api/email/generate_email_link.rs`, `api/mobile_welcome_email.rs`,
+  `api/merge/create_merge_request.rs`. Sign-in links and invites move to
+  `POST /v1/system-mail/send` with the team's linked organization id.
+- Cast: `EmailingDomainService.getWorkspaceSenderAddress` and its callers
+  `reset-password.service.ts`, `workspace-invitation.service.ts` (and the
+  unwired `email-verification.service.ts`); the manual Cloudflare/SES drivers
+  in `emailing-domain/drivers` retire. Cast's custom agent domains
+  (`/v1/cast/mail-domains/ensure`) move to organization uses; existing
+  `agents.<domain>` objects in Cast workspace tenants block an organization use
+  of the same hostname until migrated.

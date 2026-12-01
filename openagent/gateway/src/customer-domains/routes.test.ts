@@ -1,0 +1,213 @@
+import { createHmac } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { CustomerDomainsConfig } from '../config.js';
+import { FakeResolver, FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
+import { createCustomerDomains } from './index.js';
+import { customerDomainRoutes } from './routes.js';
+
+const domainToken = 'd'.repeat(40);
+const townToken = 't'.repeat(40);
+const castToken = 'c'.repeat(40);
+const eventsSecret = 'e'.repeat(40);
+
+const config: CustomerDomainsConfig = {
+  domainUsesToken: domainToken,
+  domainEventsWebhookSecrets: ['r'.repeat(40), eventsSecret],
+  productServiceTokens: new Map([[townToken, 'town'], [castToken, 'cast']]),
+  dkimSelectorPrefix: 'visca',
+  mailFromLabel: 'bounce',
+  platformDomains: ['agents.visca.ai', 'visca.ai'],
+  provider: { kind: 'disabled' },
+  platformFromAddress: 'noreply@send.visca.ai',
+  platformFromName: 'Visca',
+  systemMailLocalPart: 'noreply',
+};
+
+let server: Server | undefined;
+afterEach(() => new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve())));
+
+async function start() {
+  const provider = new FakeSendingProvider();
+  const resolver = new FakeResolver();
+  const store = new MemoryDomainUseStore();
+  const customerDomains = createCustomerDomains({
+    config,
+    mailHost: 'mx.agents.visca.ai',
+    store,
+    provider,
+    resolver,
+    domainUsesVerifier: { verify: async (token) => token === 'header.identity.jwt' },
+  });
+  const mailboxCalls: unknown[] = [];
+  const handler = customerDomainRoutes({
+    customerDomains,
+    mailboxes: {
+      ensureOrganizationMailbox: async (input, aliasDomainActive) => {
+        mailboxCalls.push(input);
+        for (const alias of input.aliases) await aliasDomainActive(alias.split('@')[1] ?? '');
+        return { accountId: 'a1', address: 'mbx-1@org-acme.agents.visca.ai', aliases: input.aliases, created: true, tenantId: 't1' };
+      },
+      retireOrganizationMailbox: async () => ({ address: 'x', retired: false }),
+      sendOrganizationMailbox: async () => {
+        throw new Error('not used');
+      },
+    },
+    log: () => undefined,
+  });
+  server = createServer(async (request, response) => {
+    try {
+      if (!(await handler(request, response, new URL(request.url ?? '/', 'http://local')))) {
+        response.writeHead(404).end();
+      }
+    } catch {
+      response.writeHead(500).end();
+    }
+  });
+  await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${(server?.address() as AddressInfo).port}`;
+  const call = (path: string, init: { method?: string; token?: string; body?: unknown; headers?: Record<string, string> } = {}) =>
+    fetch(`${base}${path}`, {
+      method: init.method ?? 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init.token ? { Authorization: `Bearer ${init.token}` } : {}),
+        ...init.headers,
+      },
+      ...(init.body === undefined ? {} : { body: typeof init.body === 'string' ? init.body : JSON.stringify(init.body) }),
+    });
+  return { call, provider, resolver, store, mailboxCalls };
+}
+
+const use = { use_id: 'use_1', tenant_id: 'default', organization_id: 'org_acme', hostname: 'send.acme.com', purpose: 'system_mail' };
+
+describe('records provider routes', () => {
+  it('requires the domain service token; product tokens are not enough', async () => {
+    const { call } = await start();
+    expect((await call('/internal/domain-uses', { body: use })).status).toBe(401);
+    expect((await call('/internal/domain-uses', { body: use, token: townToken })).status).toBe(401);
+    expect((await call('/internal/domain-uses/use_1', { method: 'DELETE', token: castToken })).status).toBe(401);
+  });
+
+  it('provisions (201 then 200), reports status, refuses cross-organization claims and deletes idempotently', async () => {
+    const { call } = await start();
+    const first = await call('/internal/domain-uses', { body: use, token: domainToken });
+    expect(first.status).toBe(201);
+    const { records } = await first.json() as { records: Array<{ name: string }> };
+    expect(records.map((record) => record.name)).toContain('visca1._domainkey.send.acme.com');
+    const second = await call('/internal/domain-uses', { body: use, token: domainToken });
+    expect(second.status).toBe(200);
+    expect((await second.json() as { records: unknown }).records).toEqual(records);
+
+    const stolen = await call('/internal/domain-uses', {
+      body: { ...use, use_id: 'use_x', tenant_id: 'default', organization_id: 'org_evil' }, token: domainToken,
+    });
+    expect(stolen.status).toBe(409);
+    expect(await stolen.json()).toMatchObject({ error: 'hostname_owned_elsewhere' });
+
+    const status = await call('/internal/domain-uses/use_1', { method: 'GET', token: domainToken });
+    expect(await status.json()).toMatchObject({ tenant_id: 'default', organization_id: 'org_acme', state: 'active', sending: 'pending' });
+
+    expect((await call('/internal/domain-uses/use_1', { method: 'DELETE', token: domainToken })).status).toBe(204);
+    expect((await call('/internal/domain-uses/use_1', { method: 'DELETE', token: domainToken })).status).toBe(204);
+    expect((await call('/internal/domain-uses/nope', { method: 'GET', token: domainToken })).status).toBe(404);
+  });
+
+  it('accepts a verified domain service JWT instead of the shared token', async () => {
+    const { call } = await start();
+    expect((await call('/internal/domain-uses', { body: use, token: 'header.identity.jwt' })).status).toBe(201);
+    expect((await call('/internal/domain-uses', { body: use, token: 'header.forged.jwt' })).status).toBe(401);
+  });
+
+  it('maps invalid input to 400 and refused hostnames to 422', async () => {
+    const { call } = await start();
+    expect((await call('/internal/domain-uses', { body: { ...use, extra: 1 }, token: domainToken })).status).toBe(400);
+    expect((await call('/internal/domain-uses', { body: '{', token: domainToken })).status).toBe(400);
+    const platform = await call('/internal/domain-uses', {
+      body: { ...use, hostname: 'send.visca.ai' }, token: domainToken,
+    });
+    expect(platform.status).toBe(422);
+    expect(await platform.json()).toMatchObject({ error: 'platform_hostname' });
+    expect((await call('/internal/domain-uses/bad%2Fid', { method: 'GET', token: domainToken })).status).toBe(400);
+  });
+});
+
+describe('system mail and domain event routes', () => {
+  it('binds the product to its token and sends through the platform when no domain is active', async () => {
+    const { call, provider } = await start();
+    const body = { tenant_id: 'default', organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com', variables: { code: 'AB12', expires_in_minutes: 5 } };
+    expect((await call('/v1/system-mail/send', { body })).status).toBe(401);
+    expect((await call('/v1/system-mail/send', { body, token: domainToken })).status).toBe(401);
+    const sent = await call('/v1/system-mail/send', { body, token: castToken });
+    expect(sent.status).toBe(202);
+    expect(await sent.json()).toMatchObject({ sender: { kind: 'platform', address: 'noreply@send.visca.ai' } });
+    expect(provider.sent[0]?.tags.product).toBe('cast');
+    expect(provider.sent[0]?.subject).toContain('Cast');
+  });
+
+  it('accepts only correctly signed domain events', async () => {
+    const { call, resolver } = await start();
+    const body = JSON.stringify({
+      id: 'evt_1', type: 'domain_use.degraded', created_at: '2026-12-01T00:00:00Z',
+      data: { tenant_id: 'default', organization_id: 'org_acme', hostname: 'send.acme.com', status: 'degraded' },
+    });
+    const timestamp = Math.floor(Date.now() / 1_000);
+    const signature = `t=${timestamp},v1=${createHmac('sha256', eventsSecret).update(`${timestamp}.${body}`).digest('hex')}`;
+    expect((await call('/v1/domain-events', { body, headers: { 'Visca-Signature': 't=1,v1=00' } })).status).toBe(401);
+    const accepted = await call('/v1/domain-events', { body, headers: { 'Visca-Signature': signature } });
+    expect(accepted.status).toBe(202);
+    expect(resolver.invalidated).toEqual(['send.acme.com']);
+    const replay = await call('/v1/domain-events', { body, headers: { 'Visca-Signature': signature } });
+    expect(await replay.json()).toMatchObject({ duplicate: true });
+  });
+
+  it('checks organization mailbox alias domains against the organization', async () => {
+    const { call, mailboxCalls } = await start();
+    const response = await call('/v1/organization-mailboxes/ensure', {
+      token: townToken,
+      body: { tenant_id: 'default', organization_id: 'org_acme', mailbox_id: 'm1', display_name: 'Sales', aliases: ['sales@agents.acme.com'] },
+    });
+    expect(response.status).toBe(201);
+    expect(mailboxCalls).toHaveLength(1);
+  });
+});
+
+describe('parseBearerToken', () => {
+  it('parses the scheme case-insensitively and trims', async () => {
+    const { parseBearerToken } = await import('./routes.js');
+    expect(parseBearerToken('Bearer abc')).toBe('abc');
+    expect(parseBearerToken('bearer   abc  ')).toBe('abc');
+    expect(parseBearerToken('BEARER\tabc')).toBe('abc');
+    expect(parseBearerToken('Bearerabc')).toBeUndefined();
+    expect(parseBearerToken('Basic abc')).toBeUndefined();
+    expect(parseBearerToken('Bearer    ')).toBeUndefined();
+    expect(parseBearerToken(undefined)).toBeUndefined();
+  });
+
+  it('handles a long padded header in linear time', async () => {
+    const { parseBearerToken } = await import('./routes.js');
+    const started = performance.now();
+    expect(parseBearerToken(`bearer ${' '.repeat(1_000_000)}x`)).toBe('x');
+    expect(parseBearerToken(`bearer ${' '.repeat(1_000_000)}`)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+});
+
+describe('owner pair in product bodies (contract v1.5)', () => {
+  it('answers 422 owner_incomplete for half an owner and 400 for a mailbox without tenant', async () => {
+    const { call } = await start();
+    const half = await call('/v1/system-mail/send', {
+      token: townToken,
+      body: { organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com', variables: { code: 'AB12', expires_in_minutes: 5 } },
+    });
+    expect(half.status).toBe(422);
+    expect(await half.json()).toMatchObject({ error: 'owner_incomplete' });
+    const mailbox = await call('/v1/organization-mailboxes/ensure', {
+      token: townToken,
+      body: { organization_id: 'org_acme', mailbox_id: 'm1', display_name: 'Sales', aliases: [] },
+    });
+    expect(mailbox.status).toBe(400);
+  });
+});
