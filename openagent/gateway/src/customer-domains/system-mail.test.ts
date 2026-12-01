@@ -322,24 +322,44 @@ describe('sender name and variables (M2)', () => {
     expect(result.sender).toMatchObject({ kind: 'custom', name: 'Acme', address: 'noreply@send.acme.com' });
   });
 
-  it('refuses link-like, markup and invisible text in names and sender_name', () => {
+  it('allows dotted names but refuses working links, addresses and markup in names', () => {
+    const invite = (name: string) => renderTemplate('invitation', 'town', {
+      inviter_name: 'Ada', organization_name: name, accept_url: 'https://town.visca.ai/i',
+    });
     const bad = [
-      'acme.com', 'Visit www.acme', 'https://x', 'login.acme.co', 'a@b', 'St.Louis', '<b>x</b>',
-      'Ada‮evil', 'zero​width', 'line\nbreak', 'x'.repeat(65),
+      'paypal.com/login', 'a@b.co', 'https://x', 'Visit www.acme', 'acme.com?x=1', 'acme.com#top', 'a\\b',
+      '<b>x</b>', 'Ada\u202eevil', 'zero\u200bwidth', 'line\nbreak', 'x'.repeat(33), 'x'.repeat(65),
     ];
     for (const name of bad) {
-      expect(() => renderTemplate('invitation', 'town', {
-        inviter_name: name, organization_name: 'Acme', accept_url: 'https://town.visca.ai/i',
-      }), name).toThrow();
+      expect(() => invite(name), name).toThrow();
       expect(() => systemMailSendSchema.parse({
         template: 'sign_in_code', to: 'a@b.co', variables: {}, sender_name: name,
       }), name).toThrow();
     }
-    for (const name of ['Ada Lovelace', 'Acme Inc.', 'R&D (EU)', 'José Müller', 'e.g. team', 'Version 2.1']) {
-      expect(() => renderTemplate('invitation', 'town', {
-        inviter_name: name, organization_name: 'Acme', accept_url: 'https://town.visca.ai/i',
-      }), name).not.toThrow();
+    for (const name of ['Acme.io', 'Studio 2.0', 'St.Louis', 'Ada Lovelace', 'Acme Inc.', 'R&D (EU)', 'José Müller']) {
+      expect(() => invite(name), name).not.toThrow();
     }
+  });
+
+  it('renders dotted names so mail clients do not link them', () => {
+    const rendered = renderTemplate('invitation', 'town', {
+      inviter_name: 'Ada', organization_name: 'Acme.io', accept_url: 'https://town.visca.ai/i',
+    });
+    expect(rendered.html).toContain('Acme.&#8203;io');
+    expect(rendered.html).not.toMatch(/Acme\.io/u);
+    expect(rendered.html).toContain('href="https://town.visca.ai/i"');
+    expect(rendered.links).toEqual(['https://town.visca.ai/i']);
+  });
+
+  it('keeps the strict rule for free-text variables', () => {
+    for (const note of ['Join at acme.io', 'Studio.io is included', 'a@b.co', 'https://x', 'www.x']) {
+      expect(() => renderTemplate('invitation', 'town', {
+        inviter_name: 'Ada', organization_name: 'Acme', accept_url: 'https://town.visca.ai/i', invitee_note: note,
+      }), note).toThrow();
+    }
+    expect(() => renderTemplate('invitation', 'town', {
+      inviter_name: 'Ada', organization_name: 'Acme', accept_url: 'https://town.visca.ai/i', invitee_note: 'Pro is included, version 2.0',
+    })).not.toThrow();
   });
 
   it('limits mails per owner, per product without an owner and per recipient', async () => {

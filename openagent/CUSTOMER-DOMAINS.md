@@ -45,12 +45,18 @@ and a failed check refuses the send.
 - **Sender name.** The platform sender always carries the product's name
   (`Town`, `Cast`, `Visca`); `sender_name` is used only on the organization's
   own verified `send.<domain>`. The answer's `sender.name` says which was used.
-- **Text variables** are plain, one line (except `message_preview`), length-capped
-  (names 64, titles 128, notes 160, summaries 200, preview 500) and refused
-  (`400 invalid_request`) when they hold markup (`<`, `>`), control, zero-width or
-  direction-changing characters, or anything a mail client would link: a scheme,
-  `www.`, `@`, or a dotted name ending in letters (`acme.com`; also `St.Louis`).
-  Addresses are only accepted in typed fields (`requester_email`, `reply_to`).
+- **Text variables** are plain, one line (except `message_preview`) and
+  length-capped (names 64, titles 128, notes 160, summaries 200, preview 500).
+  All refuse markup (`<`, `>`) and control, zero-width or direction-changing
+  characters (`400 invalid_request`).
+  - *Names* (people, teams, organizations, titles, `sender_name`) allow a dotted
+    word (`Acme.io`, `Studio 2.0`) but refuse what makes a working link or
+    address: a scheme, `www.`, `@`, `/ \ ? # % =`, or a word over 32 characters
+    (`paypal.com/login`, `a@b.co`). In HTML a zero-width space follows each
+    dot inside a word, so clients do not link `Acme.io`; names are never links.
+  - *Free text* (`invitee_note`, `summary`, `message_preview`, `starts`) also
+    refuses any dotted name ending in letters (`acme.io`).
+  - Addresses are only accepted in typed fields (`requester_email`, `reply_to`).
 - **Links** (URL variables only, https, no credentials): an exact host from
   `SYSTEM_MAIL_LINK_HOSTS` for the calling product, or a hostname the domain
   service resolves as `purpose: web`, `status: active`, for the same tenant,
@@ -62,6 +68,10 @@ and a failed check refuses the send.
   product for mail without an owner, and per recipient address across everything.
   Over budget is `429 rate_limited` with `Retry-After`; refused sends spend nothing.
   With two replicas the effective limit is up to twice the setting.
+- **Per replica.** Rate-limit counts and `Idempotency-Key` answers live in each
+  gateway process. Follow-up: keep both in the cluster's shared Valkey
+  (`INCR` + `EXPIRE` per bucket; `SET NX` with a 24-hour expiry per key) so
+  every replica shares them.
 
 ## Records
 
@@ -187,7 +197,7 @@ active and verified by SES; every other external-mail rule is unchanged.
 | `SYSTEM_MAIL_PROVIDER` | `disabled` | `ses` needs `SES_REGION`, `SES_ACCOUNT_ID`, `SES_CONFIGURATION_SET` |
 | `SES_TENANT_PREFIX` | `visca-org-` | SES tenant per organization |
 | `SYSTEM_MAIL_PLATFORM_FROM` | `noreply@send.visca.ai` | fallback sender; must be under `PLATFORM_DOMAINS`; its display name is always the product's |
-| `SYSTEM_MAIL_LINK_HOSTS` | `town=town.visca.ai,gateway.town.visca.ai cast=cast.latticeruntime.com` | exact link hosts per product; Stage: `town=town.stage.visca.ai,gateway.town.stage.visca.ai cast=workspace.stage.latticeruntime.com` |
+| `SYSTEM_MAIL_LINK_HOSTS` | `town=town.visca.ai,town-gateway.visca.ai cast=cast.latticeruntime.com` | exact link hosts per product; Stage: `town=town.stage.visca.ai,town-gateway.stage.visca.ai cast=workspace.stage.latticeruntime.com` |
 | `SYSTEM_MAIL_LIMIT_PER_ORGANIZATION` / `_PER_PRODUCT_WITHOUT_ORGANIZATION` / `_PER_RECIPIENT` | `500` / `2000` / `20` | per hour, per replica |
 | `SYSTEM_MAIL_LOCAL_PART` | `noreply` | customer sender local part |
 | `MAIL_DKIM_SELECTOR_PREFIX` / `MAIL_FROM_LABEL` | `visca` / `bounce` | |

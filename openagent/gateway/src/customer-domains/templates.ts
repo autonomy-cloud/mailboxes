@@ -63,14 +63,34 @@ export function plainText(max: number, options: { multiLine?: boolean } = {}) {
     .refine((value) => !looksLikeLink(value), 'must not contain links, addresses or domain names');
 }
 
+// What turns a name into a working link or address: a scheme, `www.`, `@`,
+// path or query characters, or a long run without spaces.
+const LINK_PARTS = /:\/\/|\bwww\.|[@/\\?#%=]/iu;
+const LONGEST_WORD = 32;
+
+/**
+ * A name (person, team, organization, title): plain one-line text where a
+ * dotted word such as `Acme.io` or `Studio 2.0` is fine, but nothing that
+ * makes a working link or address. Free-text variables use `plainText`.
+ * Rendered HTML also breaks dotted words so clients do not link them.
+ */
+export function nameText(max: number) {
+  return z.string().trim().min(1).max(max)
+    .refine((value) => !/[\r\n]/u.test(value), 'must be one line')
+    .refine((value) => !INVISIBLE.test(value), 'contains control or invisible characters')
+    .refine((value) => !MARKUP.test(value), 'must not contain markup')
+    .refine((value) => !LINK_PARTS.test(value), 'must not contain a link or an address')
+    .refine((value) => value.split(/\s+/u).every((word) => word.length <= LONGEST_WORD), 'contains a word that is too long');
+}
+
 export const emailAddress = z.string().trim().toLowerCase().max(254).refine(
   (value) => /^[^\s@<>(),;:"\\[\]]{1,64}@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u.test(value),
   'invalid email address',
 );
 
-const personName = plainText(64);
-const organizationName = plainText(64);
-const title = plainText(128);
+const personName = nameText(64);
+const organizationName = nameText(64);
+const title = nameText(128);
 const code = z.string().regex(/^[A-Za-z0-9-]{4,16}$/u);
 
 export const templateVariables = {
@@ -324,7 +344,7 @@ function compose(input: { subject: string; paragraphs: Paragraph[]; headers?: Re
     return `${paragraph.label}: ${paragraph.link}`;
   }).join('\n\n');
   const body = input.paragraphs.map((paragraph) => {
-    if (typeof paragraph === 'string') return `<p style="margin:0 0 16px">${escapeHtml(paragraph)}</p>`;
+    if (typeof paragraph === 'string') return `<p style="margin:0 0 16px">${unlinkable(escapeHtml(paragraph))}</p>`;
     if ('code' in paragraph) {
       return `<p style="margin:0 0 16px;font-size:24px;font-weight:600;letter-spacing:2px">${escapeHtml(paragraph.code)}</p>`;
     }
@@ -337,6 +357,11 @@ function compose(input: { subject: string; paragraphs: Paragraph[]; headers?: Re
   const html = '<!doctype html><html><body style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;'
     + `font-size:15px;line-height:1.5;color:#1a1a1a">${body}</body></html>`;
   return { subject: input.subject, text: `${text}\n`, html, links, headers: input.headers ?? {} };
+}
+
+/** A zero-width space after each dot between letters or digits keeps mail clients from linking `Acme.io`. */
+function unlinkable(html: string): string {
+  return html.replace(/([\p{L}\p{N}])\.(?=[\p{L}\p{N}])/gu, '$1.&#8203;');
 }
 
 export function escapeHtml(value: string): string {

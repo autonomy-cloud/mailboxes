@@ -6,7 +6,7 @@ import { isOpaqueId, ownerKey, type Owner } from './hostnames.js';
 import { identityReady, SendingPausedError, type SendingProvider } from './sending-provider.js';
 import {
   emailAddress,
-  plainText,
+  nameText,
   PRODUCT_DISPLAY_NAMES,
   renderTemplate,
   TEMPLATE_NAMES,
@@ -21,7 +21,7 @@ export const systemMailSendSchema = z.object({
   to: emailAddress,
   variables: z.record(z.string(), z.unknown()),
   /** Display name, used only on the organization's own sending host; the platform sender always carries the product name. */
-  sender_name: plainText(64).optional(),
+  sender_name: nameText(64).optional(),
   sender_hostname: z.string().trim().toLowerCase().max(253).optional(),
   reply_to: emailAddress.optional(),
 }).strict();

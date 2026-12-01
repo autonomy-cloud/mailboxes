@@ -58,8 +58,8 @@ const environmentSchema = z.object({
   SES_TENANT_PREFIX: z.string().trim().regex(/^[A-Za-z0-9_-]{0,20}$/u).default('visca-org-'),
   SYSTEM_MAIL_PLATFORM_FROM: z.string().trim().regex(/^[a-z0-9._+-]+@[a-z0-9.-]+$/u).default('noreply@send.visca.ai'),
   // Exact hosts each product's system-mail links may use, besides the owner's own active web hostnames:
-  // `town=town.visca.ai,gateway.town.visca.ai cast=cast.latticeruntime.com`. No wildcards.
-  SYSTEM_MAIL_LINK_HOSTS: z.string().default('town=town.visca.ai,gateway.town.visca.ai cast=cast.latticeruntime.com'),
+  // `town=town.visca.ai,town-gateway.visca.ai cast=cast.latticeruntime.com`. No wildcards.
+  SYSTEM_MAIL_LINK_HOSTS: z.string().default('town=town.visca.ai,town-gateway.visca.ai cast=cast.latticeruntime.com'),
   // Per gateway replica, per hour.
   SYSTEM_MAIL_LIMIT_PER_ORGANIZATION: z.coerce.number().int().min(1).max(1_000_000).default(500),
   SYSTEM_MAIL_LIMIT_PER_PRODUCT_WITHOUT_ORGANIZATION: z.coerce.number().int().min(1).max(1_000_000).default(2000),
