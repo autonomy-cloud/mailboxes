@@ -70,6 +70,8 @@ export type OutboundMessage = {
   subject: string;
   text: string;
   html: string;
+  /** Extra message headers from the template (for example `List-Unsubscribe`). */
+  headers?: Record<string, string>;
   tags: Record<string, string>;
 };
 
@@ -264,6 +266,9 @@ export class SesSendingProvider implements SendingProvider {
             Text: { Data: message.text, Charset: 'UTF-8' },
             Html: { Data: message.html, Charset: 'UTF-8' },
           },
+          ...(message.headers && Object.keys(message.headers).length > 0
+            ? { Headers: Object.entries(message.headers).map(([Name, Value]) => ({ Name, Value })) }
+            : {}),
         },
       },
       EmailTags: Object.entries(message.tags).map(([Name, Value]) => ({ Name, Value })),

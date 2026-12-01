@@ -3,11 +3,20 @@ import { describe, expect, it } from 'vitest';
 import { DomainUseService } from './domain-uses.js';
 import { FakeResolver, FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
 import { SendingPausedError } from './sending-provider.js';
-import { OwnerIncompleteError, SystemMailService, systemMailSendSchema, TemplateLinkRefusedError } from './system-mail.js';
-import { renderTemplate } from './templates.js';
+import {
+  IdempotencyKeyReusedError,
+  OwnerIncompleteError,
+  RateLimitedError,
+  SystemMailService,
+  systemMailSendSchema,
+  TemplateLinkRefusedError,
+} from './system-mail.js';
+import { renderTemplate, type TemplateName } from './templates.js';
 import { ownerKey } from './hostnames.js';
 
-async function setup() {
+const LIMITS = { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 1000 };
+
+async function setup(limits: Partial<typeof LIMITS> = {}) {
   const store = new MemoryDomainUseStore();
   const provider = new FakeSendingProvider();
   const resolver = new FakeResolver();
@@ -25,9 +34,9 @@ async function setup() {
     provider,
     settings: {
       platformFromAddress: 'noreply@send.visca.ai',
-      platformFromName: 'Visca',
       localPart: 'noreply',
-      platformLinkSuffixes: ['visca.ai'],
+      productLinkHosts: { town: ['town.visca.ai'], cast: ['cast.example.com'], mail: [] },
+      limits: { ...LIMITS, ...limits },
     },
     now: () => now,
     log: (entry) => logs.push(entry),
@@ -45,6 +54,14 @@ const code = (organization_id?: string, tenant_id = 'default') => systemMailSend
   variables: { code: 'AB12CD', expires_in_minutes: 10 },
 });
 
+const invite = (organization_id: string, accept_url: string, tenant_id = 'default') => systemMailSendSchema.parse({
+  tenant_id,
+  organization_id,
+  template: 'invitation',
+  to: 'new@example.com',
+  variables: { inviter_name: 'Ada', organization_name: 'Acme', accept_url },
+});
+
 describe('SystemMailService sender resolution', () => {
   it('sends from the customer domain only when provisioned, active and provider-verified', async () => {
     const { mail, provider, resolver } = await setup();
@@ -60,10 +77,12 @@ describe('SystemMailService sender resolution', () => {
     resolver.activate('send.acme.com', 'org_acme', 'system_mail');
     provider.verify('send.acme.com');
     const result = await mail.send('town', code('org_acme'));
-    expect(result.sender).toEqual({ address: 'noreply@send.acme.com', kind: 'custom', hostname: 'send.acme.com' });
+    expect(result.sender).toEqual({
+      address: 'noreply@send.acme.com', name: 'Town', kind: 'custom', hostname: 'send.acme.com',
+    });
     expect(provider.sent.at(-1)).toMatchObject({
       owner: { tenantId: 'default', organizationId: 'org_acme' },
-      from: { address: 'noreply@send.acme.com', name: 'Visca' },
+      from: { address: 'noreply@send.acme.com', name: 'Town' },
       to: 'person@example.com',
       tags: { product: 'town', template: 'sign_in_code', sender_kind: 'custom', tenant: 'default', organization: 'org_acme' },
     });
@@ -97,7 +116,7 @@ describe('SystemMailService sender resolution', () => {
   it('sends from the platform without an organization', async () => {
     const { mail, provider } = await setup();
     const result = await mail.send('cast', code());
-    expect(result.sender).toEqual({ address: 'noreply@send.visca.ai', kind: 'platform' });
+    expect(result.sender).toEqual({ address: 'noreply@send.visca.ai', name: 'Cast', kind: 'platform' });
     expect(provider.sent.at(-1)?.owner).toBeUndefined();
   });
 
@@ -126,24 +145,60 @@ describe('SystemMailService sender resolution', () => {
 });
 
 describe('SystemMailService links', () => {
-  const invite = (organization_id: string, accept_url: string, tenant_id = 'default') => systemMailSendSchema.parse({
-    tenant_id,
-    organization_id,
-    template: 'invitation',
-    to: 'new@example.com',
-    variables: { inviter_name: 'Ada', organization_name: 'Acme', accept_url },
-  });
 
-  it('allows platform links and the organization\'s own active hostnames only', async () => {
-    const { mail, resolver } = await setup();
+  it('allows the product\'s exact hosts and the owner\'s own active web hostnames only (M3)', async () => {
+    const { mail, resolver, provider } = await setup();
+    // Exact product host: yes. Any other host under the platform domain: no.
+    await mail.send('town', invite('org_acme', 'https://town.visca.ai/invite/abc'));
+    for (const url of ['https://other.town.visca.ai/x', 'https://visca.ai/x', 'https://id.visca.ai/x']) {
+      await expect(mail.send('town', invite('org_acme', url))).rejects.toBeInstanceOf(TemplateLinkRefusedError);
+    }
+    // Another product's host is not this product's.
+    await expect(mail.send('town', invite('org_acme', 'https://cast.example.com/x')))
+      .rejects.toBeInstanceOf(TemplateLinkRefusedError);
+    // The owner's platform hostname (`<label>.town.visca.ai`), resolved for this owner: yes.
+    resolver.activate('acme.town.visca.ai', 'org_acme', 'web', 'default', { kind: 'platform' });
     await mail.send('town', invite('org_acme', 'https://acme.town.visca.ai/invite/abc'));
+    // ...but not for another owner, nor without an owner.
+    await expect(mail.send('town', invite('org_other', 'https://acme.town.visca.ai/invite/abc')))
+      .rejects.toBeInstanceOf(TemplateLinkRefusedError);
+    // The owner's custom web hostname needs the owner's own sending host.
     resolver.activate('town.acme.com', 'org_acme', 'web');
-    await mail.send('town', invite('org_acme', 'https://town.acme.com/invite/abc'));
+    await expect(mail.send('town', invite('org_acme', 'https://town.acme.com/invite/abc')))
+      .rejects.toBeInstanceOf(TemplateLinkRefusedError);
+    resolver.activate('send.acme.com', 'org_acme', 'system_mail');
+    provider.verify('send.acme.com');
+    expect((await mail.send('town', invite('org_acme', 'https://town.acme.com/invite/abc'))).sender.kind).toBe('custom');
+    // Other owners' hostnames and unknown hosts: never.
     resolver.activate('town.other.com', 'org_other', 'web');
     await expect(mail.send('town', invite('org_acme', 'https://town.other.com/invite/abc')))
       .rejects.toBeInstanceOf(TemplateLinkRefusedError);
     await expect(mail.send('town', invite('org_acme', 'https://evil.example/invite')))
       .rejects.toBeInstanceOf(TemplateLinkRefusedError);
+  });
+
+  it('refuses the owner\'s mail hostnames, inactive web hostnames and another product\'s hostnames as links', async () => {
+    const { mail, resolver, provider } = await setup();
+    resolver.activate('send.acme.com', 'org_acme', 'system_mail');
+    provider.verify('send.acme.com');
+    // A sending host is not a web host (`https://send.acme.com/phish`).
+    await expect(mail.send('town', invite('org_acme', 'https://send.acme.com/phish')))
+      .rejects.toBeInstanceOf(TemplateLinkRefusedError);
+    resolver.activate('cast.acme.com', 'org_acme', 'web', 'default', { product: 'cast' });
+    await expect(mail.send('town', invite('org_acme', 'https://cast.acme.com/x')))
+      .rejects.toBeInstanceOf(TemplateLinkRefusedError);
+    resolver.activate('old.acme.com', 'org_acme', 'web', 'default', { status: 'degraded' });
+    await expect(mail.send('town', invite('org_acme', 'https://old.acme.com/x')))
+      .rejects.toBeInstanceOf(TemplateLinkRefusedError);
+  });
+
+  it('refuses owner hostnames without an owner', async () => {
+    const { mail, resolver } = await setup();
+    resolver.activate('acme.town.visca.ai', 'org_acme', 'web', 'default', { kind: 'platform' });
+    await expect(mail.send('town', systemMailSendSchema.parse({
+      template: 'email_verification', to: 'n@example.com',
+      variables: { verify_url: 'https://acme.town.visca.ai/verify' },
+    }))).rejects.toBeInstanceOf(TemplateLinkRefusedError);
   });
 
   it('rejects non-https and credentialed links at validation', () => {
@@ -218,10 +273,199 @@ describe('system mail owners (contract v1.5)', () => {
 
   it('allows links only to hostnames of the same owner pair', async () => {
     const { mail, resolver } = await setup();
-    resolver.activate('town.acme.com', 'org_acme', 'web', 'enterprise1');
+    resolver.activate('town.acme.com', 'org_acme', 'web', 'enterprise1', { kind: 'platform' });
     await expect(mail.send('town', systemMailSendSchema.parse({
       tenant_id: 'default', organization_id: 'org_acme', template: 'invitation', to: 'n@example.com',
       variables: { inviter_name: 'Ada', organization_name: 'Acme', accept_url: 'https://town.acme.com/i' },
+    }))).rejects.toBeInstanceOf(TemplateLinkRefusedError);
+  });
+});
+
+describe('reputation pause (M1)', () => {
+  it('refuses a paused owner even when no custom sender resolves', async () => {
+    const { mail, provider } = await setup();
+    provider.paused.add(ownerKey({ tenantId: 'default', organizationId: 'org_acme' }));
+    // send.acme.com is provisioned but not active: the sender would be the platform.
+    await expect(mail.send('town', code('org_acme'))).rejects.toBeInstanceOf(SendingPausedError);
+    // Removing the use does not help either.
+    await expect(mail.send('cast', code('org_acme'))).rejects.toBeInstanceOf(SendingPausedError);
+    expect(provider.sent).toHaveLength(0);
+  });
+
+  it('refuses when the pause lookup fails, instead of sending', async () => {
+    const { mail, provider } = await setup();
+    provider.organizationSendingPaused = async () => { throw new Error('provider unavailable'); };
+    await expect(mail.send('town', code('org_acme'))).rejects.toThrow('provider unavailable');
+    expect(provider.sent).toHaveLength(0);
+  });
+});
+
+describe('sender name and variables (M2)', () => {
+  it('always names the product on the platform sender, whatever sender_name says', async () => {
+    const { mail, provider } = await setup();
+    const result = await mail.send('town', systemMailSendSchema.parse({
+      tenant_id: 'default', organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com',
+      variables: { code: 'AB12', expires_in_minutes: 5 }, sender_name: 'Visca Security',
+    }));
+    expect(result.sender).toMatchObject({ kind: 'platform', name: 'Town' });
+    expect(provider.sent.at(-1)?.from).toEqual({ address: 'noreply@send.visca.ai', name: 'Town' });
+  });
+
+  it('uses sender_name only on the owner\'s own verified sending host', async () => {
+    const { mail, provider, resolver } = await setup();
+    resolver.activate('send.acme.com', 'org_acme', 'system_mail');
+    provider.verify('send.acme.com');
+    const result = await mail.send('town', systemMailSendSchema.parse({
+      tenant_id: 'default', organization_id: 'org_acme', template: 'sign_in_code', to: 'a@example.com',
+      variables: { code: 'AB12', expires_in_minutes: 5 }, sender_name: 'Acme',
+    }));
+    expect(result.sender).toMatchObject({ kind: 'custom', name: 'Acme', address: 'noreply@send.acme.com' });
+  });
+
+  it('refuses link-like, markup and invisible text in names and sender_name', () => {
+    const bad = [
+      'acme.com', 'Visit www.acme', 'https://x', 'login.acme.co', 'a@b', 'St.Louis', '<b>x</b>',
+      'Ada‮evil', 'zero​width', 'line\nbreak', 'x'.repeat(65),
+    ];
+    for (const name of bad) {
+      expect(() => renderTemplate('invitation', 'town', {
+        inviter_name: name, organization_name: 'Acme', accept_url: 'https://town.visca.ai/i',
+      }), name).toThrow();
+      expect(() => systemMailSendSchema.parse({
+        template: 'sign_in_code', to: 'a@b.co', variables: {}, sender_name: name,
+      }), name).toThrow();
+    }
+    for (const name of ['Ada Lovelace', 'Acme Inc.', 'R&D (EU)', 'José Müller', 'e.g. team', 'Version 2.1']) {
+      expect(() => renderTemplate('invitation', 'town', {
+        inviter_name: name, organization_name: 'Acme', accept_url: 'https://town.visca.ai/i',
+      }), name).not.toThrow();
+    }
+  });
+
+  it('limits mails per owner, per product without an owner and per recipient', async () => {
+    const { mail, advance } = await setup({ perOwnerPerHour: 2, perProductWithoutOwnerPerHour: 1, perRecipientPerHour: 3 });
+    const to = (recipient: string, organization_id?: string) => systemMailSendSchema.parse({
+      ...(organization_id ? { tenant_id: 'default', organization_id } : {}),
+      template: 'sign_in_code', to: recipient, variables: { code: 'AB12', expires_in_minutes: 5 },
+    });
+    await mail.send('town', to('a@example.com', 'org_acme'));
+    await mail.send('cast', to('b@example.com', 'org_acme'));
+    const owner = await mail.send('town', to('c@example.com', 'org_acme')).catch((error) => error);
+    expect(owner).toBeInstanceOf(RateLimitedError);
+    expect(owner).toMatchObject({ scope: 'owner' });
+    expect(owner.retryAfterSeconds).toBeGreaterThan(3500);
+    // The same organization id in another tenant has its own budget.
+    await mail.send('town', to('d@example.com', 'org_acme_other'));
+    // Without an owner: one per product.
+    await mail.send('town', to('e@example.com'));
+    await expect(mail.send('town', to('f@example.com'))).rejects.toMatchObject({ scope: 'product' });
+    // Per recipient across owners and products.
+    await mail.send('cast', to('g@example.com'));
+    await mail.send('town', to('g@example.com', 'org_x'));
+    await mail.send('town', to('g@example.com', 'org_y'));
+    await expect(mail.send('town', to('g@example.com', 'org_z'))).rejects.toMatchObject({ scope: 'recipient' });
+    advance(60 * 60_000);
+    await mail.send('town', to('g@example.com', 'org_z'));
+  });
+
+  it('does not spend a budget on refused sends', async () => {
+    const { mail } = await setup({ perRecipientPerHour: 1 });
+    await expect(mail.send('town', invite('org_acme', 'https://evil.example/x'))).rejects.toBeInstanceOf(TemplateLinkRefusedError);
+    await mail.send('town', invite('org_acme', 'https://town.visca.ai/x'));
+  });
+});
+
+describe('Idempotency-Key', () => {
+  it('answers the first result again without sending twice, and refuses reuse with another body', async () => {
+    const { mail, provider } = await setup();
+    const first = await mail.send('town', code('org_acme'), 'key-1');
+    const again = await mail.send('town', code('org_acme'), 'key-1');
+    expect(again).toEqual(first);
+    expect(provider.sent).toHaveLength(1);
+    // Keys are per product.
+    await mail.send('cast', code('org_acme'), 'key-1');
+    expect(provider.sent).toHaveLength(2);
+    await expect(mail.send('town', code('org_other'), 'key-1')).rejects.toBeInstanceOf(IdempotencyKeyReusedError);
+  });
+
+  it('coalesces concurrent repeats and frees the key after a failure', async () => {
+    const { mail, provider, advance } = await setup();
+    const [a, b] = await Promise.all([mail.send('town', code(), 'k'), mail.send('town', code(), 'k')]);
+    expect(a).toEqual(b);
+    expect(provider.sent).toHaveLength(1);
+    provider.paused.add(ownerKey({ tenantId: 'default', organizationId: 'org_acme' }));
+    await expect(mail.send('town', code('org_acme'), 'k2')).rejects.toBeInstanceOf(SendingPausedError);
+    provider.paused.clear();
+    advance(60_001);
+    await mail.send('town', code('org_acme'), 'k2');
+    expect(provider.sent).toHaveLength(2);
+  });
+});
+
+describe('Town templates', () => {
+  const url = 'https://town.visca.ai/x';
+  const cases: Array<[TemplateName, Record<string, unknown>]> = [
+    ['agent_invitation', { inviter_name: 'Ada', organization_name: 'Acme', accept_url: url, sdk_guide_url: url }],
+    ['colleague_joined', { colleague_name: 'Ada', organization_name: 'Acme', signup_url: url }],
+    ['referral_invitation', { inviter_name: 'Ada', signup_url: url }],
+    ['conversation_invitation', { inviter_name: 'Ada', conversation_name: 'Launch', message_preview: 'Hi\nthere', open_url: url }],
+    ['conversation_invitation', { inviter_name: 'Ada', open_url: url }],
+    ['call_invitation', { inviter_name: 'Ada', call_title: 'Standup', join_url: url }],
+    ['calendar_reminder', { event_title: 'Standup', starts: 'Starts in 10 minutes' }],
+    ['notification_digest', {
+      count: 3, items: [{ actor_name: 'Ada', summary: 'mentioned you', url }], more_count: 2, unsubscribe_url: url,
+    }],
+    ['account_merge_code', { code: 'AB12CD', requester_email: 'ada@example.com' }],
+    ['agent_setup_link', { setup_url: url }],
+    ['continue_on_desktop', { continue_url: url }],
+    ['invitation', { inviter_name: 'Ada', organization_name: 'Acme', accept_url: url, reminder: true, invitee_note: 'Pro is included' }],
+  ];
+
+  it.each(cases)('renders %s and sends it with only allowed links', async (template, variables) => {
+    const { mail, provider } = await setup();
+    const rendered = renderTemplate(template, 'town', variables);
+    expect(rendered.subject.length).toBeGreaterThan(0);
+    expect(rendered.subject).not.toMatch(/[\r\n]/u);
+    await mail.send('town', systemMailSendSchema.parse({ template, to: 'n@example.com', variables }));
+    expect(provider.sent).toHaveLength(1);
+  });
+
+  it('adds the reminder prefix, the note, the quote and List-Unsubscribe', async () => {
+    expect(renderTemplate('invitation', 'town', {
+      inviter_name: 'Ada', organization_name: 'Acme', accept_url: 'https://town.visca.ai/i', reminder: true, invitee_note: 'Free to join',
+    })).toMatchObject({ subject: 'Reminder: Ada invited you to Acme on Town' });
+    const conversation = renderTemplate('conversation_invitation', 'town', {
+      inviter_name: 'Ada', message_preview: 'line one\nline two & more', open_url: 'https://town.visca.ai/c',
+    });
+    expect(conversation.subject).toBe('Ada invited you to a direct message on Town');
+    expect(conversation.text).toContain('> line one\n> line two & more');
+    expect(conversation.html).toContain('line one<br>line two &amp; more');
+    const { mail, provider } = await setup();
+    await mail.send('town', systemMailSendSchema.parse({
+      template: 'notification_digest', to: 'n@example.com', reply_to: 'ada@example.com',
+      variables: {
+        count: 1, items: [{ actor_name: 'Ada', summary: 'shared a doc', url: 'https://town.visca.ai/d' }],
+        more_count: 0, unsubscribe_url: 'https://town.visca.ai/unsubscribe/abc',
+      },
+    }));
+    expect(provider.sent.at(-1)).toMatchObject({
+      replyTo: 'ada@example.com',
+      headers: { 'List-Unsubscribe': '<https://town.visca.ai/unsubscribe/abc>' },
+    });
+  });
+
+  it('refuses markup in a preview, too many digest items, and links outside the allow-list in any item', async () => {
+    expect(() => renderTemplate('conversation_invitation', 'town', {
+      inviter_name: 'Ada', message_preview: 'see <a href=x>', open_url: 'https://town.visca.ai/c',
+    })).toThrow();
+    const item = { actor_name: 'Ada', summary: 'mentioned you', url: 'https://town.visca.ai/d' };
+    expect(() => renderTemplate('notification_digest', 'town', {
+      count: 21, items: Array(21).fill(item), more_count: 0, unsubscribe_url: 'https://town.visca.ai/u',
+    })).toThrow();
+    const { mail } = await setup();
+    await expect(mail.send('town', systemMailSendSchema.parse({
+      template: 'notification_digest', to: 'n@example.com',
+      variables: { count: 2, items: [item, { ...item, url: 'https://evil.example/d' }], more_count: 0, unsubscribe_url: 'https://town.visca.ai/u' },
     }))).rejects.toBeInstanceOf(TemplateLinkRefusedError);
   });
 });

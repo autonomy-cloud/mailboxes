@@ -40,8 +40,9 @@ const config: GatewayConfig = {
     platformDomains: ['agents.visca.ai', 'visca.ai'],
     provider: { kind: 'disabled' },
     platformFromAddress: 'noreply@send.visca.ai',
-    platformFromName: 'Visca',
     systemMailLocalPart: 'noreply',
+    systemMailLinkHosts: { town: ['town.visca.ai'], cast: [], mail: [] },
+    systemMailLimits: { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 1000 },
   },
 };
 
