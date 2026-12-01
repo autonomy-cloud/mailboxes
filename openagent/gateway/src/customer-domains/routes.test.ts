@@ -22,8 +22,11 @@ const config: CustomerDomainsConfig = {
   platformDomains: ['agents.visca.ai', 'visca.ai'],
   provider: { kind: 'disabled' },
   platformFromAddress: 'noreply@send.visca.ai',
-  platformFromName: 'Visca',
   systemMailLocalPart: 'noreply',
+  systemMailLinkHosts: { town: ['town.visca.ai'], cast: [], mail: [] },
+  systemMailBrandWords: ['visca'],
+  systemMailBrandNameOwners: new Set<string>(),
+  systemMailLimits: { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 2 },
 };
 
 let server: Server | undefined;
@@ -171,6 +174,58 @@ describe('system mail and domain event routes', () => {
     });
     expect(response.status).toBe(201);
     expect(mailboxCalls).toHaveLength(1);
+  });
+});
+
+describe('system mail limits and idempotency routes', () => {
+  const body = { template: 'sign_in_code', to: 'limit@example.com', variables: { code: 'AB12', expires_in_minutes: 5 } };
+
+  it('answers 429 with Retry-After once a recipient budget is spent', async () => {
+    const { call } = await start();
+    expect((await call('/v1/system-mail/send', { body, token: townToken })).status).toBe(202);
+    expect((await call('/v1/system-mail/send', { body, token: townToken })).status).toBe(202);
+    const limited = await call('/v1/system-mail/send', { body, token: townToken });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(await limited.json()).toMatchObject({ error: 'rate_limited' });
+  });
+
+  it('honours Idempotency-Key and validates it', async () => {
+    const { call, provider } = await start();
+    const headers = { 'Idempotency-Key': 'f0e1d2c3-0000-4000-8000-000000000001' };
+    const first = await call('/v1/system-mail/send', { body, token: townToken, headers });
+    const again = await call('/v1/system-mail/send', { body, token: townToken, headers });
+    expect(first.status).toBe(202);
+    expect(again.status).toBe(202);
+    expect(await again.json()).toEqual(await first.json());
+    expect(provider.sent).toHaveLength(1);
+    const reused = await call('/v1/system-mail/send', { body: { ...body, to: 'other@example.com' }, token: townToken, headers });
+    expect(reused.status).toBe(422);
+    expect(await reused.json()).toMatchObject({ error: 'idempotency_key_reused' });
+    const invalid = await call('/v1/system-mail/send', { body, token: townToken, headers: { 'Idempotency-Key': 'x'.repeat(129) } });
+    expect(invalid.status).toBe(400);
+  });
+
+  it('refuses a caller-chosen platform display name by ignoring it', async () => {
+    const { call, provider } = await start();
+    const sent = await call('/v1/system-mail/send', { body: { ...body, sender_name: 'Acme Security' }, token: townToken });
+    expect(await sent.json()).toMatchObject({ sender: { kind: 'platform', name: 'Town' } });
+    expect(provider.sent.at(-1)?.from.name).toBe('Town');
+  });
+});
+
+describe('brand name route', () => {
+  it('answers 422 brand_name_not_allowed with the field', async () => {
+    const { call } = await start();
+    const response = await call('/v1/system-mail/send', {
+      token: townToken,
+      body: {
+        template: 'invitation', to: 'n@example.com',
+        variables: { inviter_name: 'Visca Security', organization_name: 'Acme', accept_url: 'https://town.visca.ai/i' },
+      },
+    });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: 'brand_name_not_allowed', message: expect.stringContaining('inviter_name') });
   });
 });
 

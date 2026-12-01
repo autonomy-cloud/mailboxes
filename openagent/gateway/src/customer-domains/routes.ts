@@ -14,7 +14,14 @@ import { domainUseRequestSchema, DomainUseConflictError } from './domain-uses.js
 import { HostnameRefusedError, isOpaqueId } from './hostnames.js';
 import type { CustomerDomains } from './index.js';
 import { SendingPausedError } from './sending-provider.js';
-import { OwnerIncompleteError, systemMailSendSchema, TemplateLinkRefusedError } from './system-mail.js';
+import {
+  BrandNameRefusedError,
+  IdempotencyKeyReusedError,
+  OwnerIncompleteError,
+  RateLimitedError,
+  systemMailSendSchema,
+  TemplateLinkRefusedError,
+} from './system-mail.js';
 import type { Product } from './templates.js';
 
 type OrganizationMailboxes = Pick<
@@ -45,7 +52,8 @@ export function customerDomainRoutes(input: {
     } catch (error) {
       const mapped = mapError(error);
       if (!mapped) throw error;
-      json(response, mapped.status, { error: mapped.code, message: mapped.message });
+      json(response, mapped.status, { error: mapped.code, message: mapped.message },
+        mapped.retryAfterSeconds ? { 'Retry-After': String(mapped.retryAfterSeconds) } : {});
       return true;
     }
   };
@@ -126,7 +134,12 @@ export function customerDomainRoutes(input: {
       const product = authorizeProduct(request, response);
       if (!product) return true;
       const body = systemMailSendSchema.parse(await readJson(request));
-      const result = await customerDomains.systemMail.send(product, body);
+      const idempotencyHeader = request.headers['idempotency-key'];
+      if (idempotencyHeader !== undefined && (typeof idempotencyHeader !== 'string' ||
+        !/^[\x21-\x7e]{1,128}$/u.test(idempotencyHeader))) {
+        throw new RouteError(400, 'invalid_request', 'Idempotency-Key must be 1-128 visible ASCII characters');
+      }
+      const result = await customerDomains.systemMail.send(product, body, idempotencyHeader);
       log({
         level: 'info',
         event: 'system_mail.sent',
@@ -213,7 +226,7 @@ class RouteError extends Error {
   }
 }
 
-function mapError(error: unknown): { status: number; code: string; message: string } | undefined {
+function mapError(error: unknown): { status: number; code: string; message: string; retryAfterSeconds?: number } | undefined {
   if (error instanceof RouteError) return { status: error.status, code: error.code, message: error.message };
   if (error instanceof ZodError) {
     return { status: 400, code: 'invalid_request', message: 'Request body does not match the API contract' };
@@ -223,6 +236,11 @@ function mapError(error: unknown): { status: number; code: string; message: stri
   if (error instanceof SendingPausedError) {
     return { status: 409, code: 'organization_sending_paused', message: error.message };
   }
+  if (error instanceof RateLimitedError) {
+    return { status: 429, code: 'rate_limited', message: error.message, retryAfterSeconds: error.retryAfterSeconds };
+  }
+  if (error instanceof BrandNameRefusedError) return { status: 422, code: 'brand_name_not_allowed', message: error.message };
+  if (error instanceof IdempotencyKeyReusedError) return { status: 422, code: 'idempotency_key_reused', message: error.message };
   if (error instanceof TemplateLinkRefusedError) return { status: 422, code: 'link_not_allowed', message: error.message };
   if (error instanceof OwnerIncompleteError) return { status: 422, code: 'owner_incomplete', message: error.message };
   if (error instanceof InvalidMailboxOwnerError) return { status: 422, code: 'invalid_owner', message: error.message };
@@ -274,8 +292,9 @@ function parseJson(raw: Buffer): unknown {
   }
 }
 
-function json(response: ServerResponse, status: number, body: unknown): void {
+function json(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   response.writeHead(status, {
+    ...headers,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
