@@ -40,7 +40,12 @@ export class FakeStalwart {
     const body = JSON.parse(String(init?.body)) as { methodCalls: Array<[string, Record<string, unknown>, string]> };
     const [method, args, callId] = body.methodCalls[0]!;
     this.calls.push(method);
-    return json({ methodResponses: [[method, { accountId: args.accountId, ...this.#call(method, args) }, callId]] });
+    try {
+      return json({ methodResponses: [[method, { accountId: args.accountId, ...this.#call(method, args) }, callId]] });
+    } catch (error) {
+      if (error instanceof FakeMethodError) return json({ methodResponses: [['error', { type: error.message }, callId]] });
+      throw error;
+    }
   }) as typeof fetch;
 
   #id(): string {
@@ -102,13 +107,56 @@ export class FakeStalwart {
     }
   }
 
-  // Filled in by the message tests; the registry paths do not need them.
-  emailQuery(_accountId: string, _args: Record<string, unknown>): Record<string, unknown> {
-    throw new Error('Email/query not implemented');
+  emailQuery(accountId: string, args: Record<string, unknown>): Record<string, unknown> {
+    const sorted = [...(this.emails.get(accountId) ?? [])]
+      .sort((left, right) => right.receivedAt.localeCompare(left.receivedAt) || right.id.localeCompare(left.id))
+      .map((email) => email.id);
+    let start = Number(args.position ?? 0);
+    if (typeof args.anchor === 'string') {
+      const at = sorted.indexOf(args.anchor);
+      if (at < 0) throw new FakeMethodError('anchorNotFound');
+      start = at + Number(args.anchorOffset ?? 0);
+    }
+    return { ids: sorted.slice(start, start + Number(args.limit ?? 256)), position: start };
   }
 
-  emailGet(_accountId: string, _args: Record<string, unknown>): Record<string, unknown> {
-    throw new Error('Email/get not implemented');
+  emailGet(accountId: string, args: Record<string, unknown>): Record<string, unknown> {
+    const ids = args.ids as string[];
+    const list = ids.flatMap((id) => {
+      const email = this.emails.get(accountId)?.find((entry) => entry.id === id);
+      if (!email) return [];
+      const { headers, text, html } = parseMessage(email.raw);
+      const addresses = (name: string) => (headers.get(name) ?? '').split(',').map((part) => part.trim()).filter(Boolean)
+        .map((part) => {
+          const match = part.match(/^(?:"?([^"<]*)"?\s*)?<([^>]+)>$/u);
+          return match ? { name: match[1]?.trim() || null, email: match[2] } : { name: null, email: part };
+        });
+      const ids = (name: string) => (headers.get(name) ?? '').match(/<[^>]+>/gu)?.map((value) => value.slice(1, -1)) ?? null;
+      const parts = [
+        ...(text === undefined ? [] : [{ partId: '1', type: 'text/plain', value: text }]),
+        ...(html === undefined ? [] : [{ partId: '2', type: 'text/html', value: html }]),
+      ];
+      const textBody = parts.length > 1 ? parts.filter((part) => part.type === 'text/plain') : parts;
+      return [{
+        id: email.id,
+        threadId: email.threadId,
+        mailboxIds: email.mailboxIds,
+        keywords: email.keywords,
+        receivedAt: email.receivedAt,
+        from: addresses('from'),
+        to: addresses('to'),
+        cc: addresses('cc'),
+        replyTo: headers.has('reply-to') ? addresses('reply-to') : null,
+        subject: decodeHeader(headers.get('subject') ?? ''),
+        preview: (text ?? html ?? '').slice(0, 256),
+        messageId: ids('message-id'),
+        inReplyTo: ids('in-reply-to'),
+        references: ids('references'),
+        textBody: textBody.map(({ partId, type }) => ({ partId, type })),
+        bodyValues: Object.fromEntries(parts.map(({ partId, value }) => [partId, { value }])),
+      }];
+    });
+    return { list, notFound: ids.filter((id) => !list.some((email) => email.id === id)) };
   }
 
   #store(accountId: string, raw: string, mailboxIds: Record<string, boolean>, keywords: Record<string, boolean>): StoredEmail {
@@ -271,3 +319,36 @@ export const testConfig: GatewayConfig = {
     systemMailLimits: { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 1000 },
   },
 };
+
+class FakeMethodError extends Error {}
+
+/** Enough MIME for what the gateway itself writes: base64 text parts, optionally multipart/alternative. */
+function parseMessage(raw: string): { headers: Map<string, string>; text?: string; html?: string } {
+  const [head = '', ...rest] = raw.split('\r\n\r\n');
+  const headers = new Map<string, string>();
+  for (const line of head.replace(/\r\n[ \t]+/gu, ' ').split('\r\n')) {
+    const at = line.indexOf(':');
+    if (at > 0) headers.set(line.slice(0, at).trim().toLowerCase(), line.slice(at + 1).trim());
+  }
+  const body = rest.join('\r\n\r\n');
+  const result: { headers: Map<string, string>; text?: string; html?: string } = { headers };
+  const decodePart = (part: string) => {
+    const [partHead = '', ...partBody] = part.split('\r\n\r\n');
+    const value = Buffer.from(partBody.join('').replace(/\s+/gu, ''), 'base64').toString('utf8');
+    if (/text\/html/iu.test(partHead)) result.html = value;
+    else if (/text\/plain/iu.test(partHead)) result.text = value;
+  };
+  const contentType = headers.get('content-type') ?? '';
+  const boundary = contentType.match(/boundary="([^"]+)"/u)?.[1] ?? body.match(/boundary="([^"]+)"/u)?.[1];
+  if (boundary) {
+    for (const part of body.split(`--${boundary}`)) if (/Content-Type: text\//iu.test(part)) decodePart(part.trim());
+  } else {
+    // A single part: the gateway writes its headers with the message headers.
+    decodePart(`Content-Type: ${contentType}\r\n\r\n${body}`);
+  }
+  return result;
+}
+
+function decodeHeader(value: string): string {
+  return value.replace(/=\?UTF-8\?B\?([^?]+)\?=/giu, (_, encoded: string) => Buffer.from(encoded, 'base64').toString('utf8'));
+}

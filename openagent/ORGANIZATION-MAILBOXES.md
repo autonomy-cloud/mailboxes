@@ -35,10 +35,55 @@ All `POST`, JSON bodies, every body carries `tenant_id`, `organization_id` and `
 
 | Route | Body (besides the owner) | Answer |
 |---|---|---|
-| `ensure` | `display_name`, `aliases[]` | `201` created / `200` existing `{accountId, address, aliases, created, tenantId}` |
-| `retire` | | `200 {address, retired}`: keeps the mail, turns aliases off, refuses new mail. `ensure` brings it back. |
+| `ensure` | `display_name`, `aliases[]`, `sends_per_hour?` | `201` created / `200` existing `{accountId, address, aliases, created, tenantId, sendsPerHour?}` |
+| `retire` | | `200 {address, retired}`: keeps the mail (still readable), turns aliases off, refuses new mail. `ensure` brings it back. |
 | `destroy` | | `200 {address, destroyed}` (below) |
-| `send` | `from`, `to`, `cc`, `bcc`, `subject`, `text` and/or `html`, `messageId`, `inReplyTo?`, `references[]`, `attachments[]` | `202 {accountId, emailId, submissionId, messageId, externalRecipientCount}` |
+| `send-limit` | `sends_per_hour` (1–10000) | `200 {address, sendsPerHour}` |
+| `send` | `from`, `to`, `cc`, `bcc`, `subject`, `text` and/or `html`, `messageId`, `inReplyTo?`, `references[]`, `attachments[]`; header `Idempotency-Key?` | `202 {accountId, emailId, submissionId, messageId, externalRecipientCount}` |
+| `messages/list` | `cursor?`, `limit?` (1–50, default 20) | `200 {messages: [summary], next_cursor}` newest first |
+| `messages/get` | `message_id` | `200 {summary…, reply_to[], text, message_id, in_reply_to, references[]}` |
+
+A message summary is `{id, mailbox_id, thread_id, direction: inbound|outbound,
+from, from_name, to[], cc[], subject, preview, received_at}`. Every message
+comes from the named mailbox's own account; `mailbox_id` repeats it so a caller
+can check. `direction` is `outbound` for the copy of mail this mailbox sent.
+`message_id`, `in_reply_to` and `references` are in header form (`<id@host>`),
+ready to send back as `inReplyTo` / `references` on a reply. `text` is the
+plain-text parts (an HTML-only message reduced to text), cut at 1 MiB.
+
+Newest first is by the mail server's received time, which it keeps to the
+second: messages of the same second may come in either order.
+
+The cursor names the last message of the page, so mail arriving between pages
+does not shift them; a cursor whose message is gone is `400 invalid_cursor`
+(start again without one).
+
+## Send idempotency and limits
+
+With an `Idempotency-Key` (1–128 visible ASCII), scoped to (product,
+organization, mailbox):
+
+- the first answer is given again for 24 hours, without sending again;
+- the same key with another body is `422 idempotency_key_reused`;
+- a repeat while the first is still running is `409 idempotency_key_in_flight`
+  with `Retry-After: 1` (retry with the same key);
+- a failed send frees the key.
+
+Each mailbox has an hourly send limit: its own (`ensure` `sends_per_hour` or
+`send-limit`, kept on the account) or `ORGANIZATION_MAILBOX_SENDS_PER_HOUR`
+(default 20). It counts sends per clock hour; replays are not counted. Past it,
+`429 send_limit_reached` with `Retry-After` (seconds to the next hour).
+
+Both live in Valkey when `MAILBOX_STATE_REDIS_URL` (`redis://` or `rediss://`)
+is set, so every gateway replica sees the same keys and counts. Without it they
+are per process (each replica counts alone) and the gateway logs
+`organization_mailboxes.state_not_shared` at start when product tokens are set.
+Keys are prefixed with `MAILBOX_STATE_KEY_PREFIX` (default `mail-gateway:`);
+caller values are hashed into key names.
+
+A crash after the mail server accepted a message but before the answer was
+stored frees the key after 120 seconds; a retry after that sends again. This
+is the only case where a key does not mean exactly once.
 
 ## Destroy
 
@@ -60,7 +105,12 @@ zero quotas, marked `state=destroyed`. So:
 |---|---|---|
 | 400 | `invalid_request` | Body does not match the contract |
 | 401 | `invalid_token` | No or unknown product token |
+| 400 | `invalid_cursor` | The list cursor's message is gone or the cursor is malformed |
 | 404 | `mailbox_not_found` | Missing, destroyed (except `ensure`/`destroy`), or another product's |
+| 404 | `message_not_found` | No such message in this mailbox |
+| 409 | `idempotency_key_in_flight` | The same key is still being sent (`Retry-After: 1`) |
+| 422 | `idempotency_key_reused` | The key was used with another body |
+| 429 | `send_limit_reached` | The mailbox's hourly limit is spent (`Retry-After`) |
 | 409 | `mailbox_owned_elsewhere` | `ensure` of an id another product holds |
 | 409 | `mailbox_destroyed` | `ensure` of a destroyed mailbox |
 | 409 | `alias_taken` | An alias is already another account's address |
@@ -69,3 +119,14 @@ zero quotas, marked `state=destroyed`. So:
 | 422 | `sender_not_allowed` | `from` is not an enabled address of this mailbox |
 | 403 | `external_*` | A recipient outside the mail server is refused (external delivery is off by default) |
 | 503 | `service_not_configured` | No product tokens |
+
+## Tests
+
+- `npm test`: unit tests, including the routes against an in-memory fake of
+  the mail server (`organization-mailboxes/fake-stalwart.test-support.ts`).
+- `MAILBOX_STATE_TEST_REDIS_URL=redis://… npm test` also runs the state store
+  against Valkey, including two replicas sharing one server.
+- `npm run test:organization-mailboxes-live` with
+  `ORGANIZATION_MAILBOXES_LIVE_URL`, `…_MAIL_DOMAIN`, `…_TOWN_TOKEN` and
+  optionally `…_CAST_TOKEN` runs the whole contract (create, internal send,
+  list, read, reply, limit, destroy) against a running gateway.

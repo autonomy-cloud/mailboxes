@@ -15,6 +15,7 @@ import {
 import { loadConfig } from './config.js';
 import { createStalwartCustomerDomains } from './customer-domains/index.js';
 import { customerDomainRoutes, parseBearerToken } from './customer-domains/routes.js';
+import { MemoryMailboxStateStore, RedisMailboxStateStore } from './organization-mailboxes/state-store.js';
 import { initializeStalwart } from './startup.js';
 import { ExternalMailRefusedError, StalwartClient } from './stalwart-client.js';
 import { telemetryAccountId } from './telemetry.js';
@@ -26,7 +27,18 @@ const customerDomains = createStalwartCustomerDomains(
   stalwart,
   config.stalwartMailHost,
 );
-const customerRoutes = customerDomainRoutes({ customerDomains, mailboxes: stalwart });
+const organizationMailboxConfig = config.customerDomains.organizationMailboxes;
+const mailboxState = organizationMailboxConfig?.stateRedisUrl
+  ? RedisMailboxStateStore.fromUrl(organizationMailboxConfig.stateRedisUrl, organizationMailboxConfig.stateKeyPrefix)
+  : new MemoryMailboxStateStore();
+if (!mailboxState.shared && config.customerDomains.productServiceTokens.size > 0) {
+  console.warn(JSON.stringify({
+    level: 'warn',
+    event: 'organization_mailboxes.state_not_shared',
+    message: 'MAILBOX_STATE_REDIS_URL is unset: send idempotency and hourly limits are per replica',
+  }));
+}
+const customerRoutes = customerDomainRoutes({ customerDomains, mailboxes: stalwart, mailboxState });
 
 const server = createServer(async (request, response) => {
   try {

@@ -46,6 +46,11 @@ const environmentSchema = z.object({
   DOMAIN_EVENTS_WEBHOOK_SECRET: z.string().optional(),
   // Products calling system mail and organization mailboxes: `town=<token> cast=<token>`.
   PRODUCT_SERVICE_TOKENS: z.string().default(''),
+  // Shared state for organization mailboxes (send idempotency, hourly limits):
+  // redis:// or rediss:// to Valkey. Unset: kept per process, so each replica counts alone.
+  MAILBOX_STATE_REDIS_URL: z.string().regex(/^rediss?:\/\/\S+$/u).optional(),
+  MAILBOX_STATE_KEY_PREFIX: z.string().regex(/^[A-Za-z0-9:_-]{1,64}$/u).default('mail-gateway:'),
+  ORGANIZATION_MAILBOX_SENDS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(20),
   MAIL_DKIM_SELECTOR_PREFIX: z.string().trim().regex(/^[a-z][a-z0-9-]{0,20}$/u).default('visca'),
   MAIL_FROM_LABEL: z.string().trim().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u).default('bounce'),
   MAIL_DMARC_REPORT_ADDRESS: z.string().trim().regex(/^[^\s@;,]+@[a-z0-9.-]+$/iu).optional(),
@@ -92,6 +97,8 @@ export type CustomerDomainsConfig = {
   /** Every currently accepted event signing secret (rotation: add the new one first). */
   domainEventsWebhookSecrets: readonly string[];
   productServiceTokens: ReadonlyMap<string, 'town' | 'cast' | 'mail'>;
+  /** Organization mailboxes: shared state and the default hourly send limit. */
+  organizationMailboxes?: { stateRedisUrl?: string; stateKeyPrefix: string; sendsPerHour: number };
   dkimSelectorPrefix: string;
   mailFromLabel: string;
   dmarcReportAddress?: string;
@@ -263,6 +270,11 @@ function customerDomainsConfig(
       : {}),
     domainEventsWebhookSecrets: parseWebhookSecrets(parsed.DOMAIN_EVENTS_WEBHOOK_SECRET ?? ''),
     productServiceTokens: parseProductServiceTokens(parsed.PRODUCT_SERVICE_TOKENS),
+    organizationMailboxes: {
+      ...(parsed.MAILBOX_STATE_REDIS_URL ? { stateRedisUrl: parsed.MAILBOX_STATE_REDIS_URL } : {}),
+      stateKeyPrefix: parsed.MAILBOX_STATE_KEY_PREFIX,
+      sendsPerHour: parsed.ORGANIZATION_MAILBOX_SENDS_PER_HOUR,
+    },
     dkimSelectorPrefix: parsed.MAIL_DKIM_SELECTOR_PREFIX,
     mailFromLabel: parsed.MAIL_FROM_LABEL,
     ...(parsed.MAIL_DMARC_REPORT_ADDRESS ? { dmarcReportAddress: parsed.MAIL_DMARC_REPORT_ADDRESS.toLowerCase() } : {}),

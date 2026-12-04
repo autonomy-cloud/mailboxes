@@ -102,6 +102,21 @@ export type CustomerSenderCheck = (
   tenantId: string,
 ) => Promise<boolean>;
 
+/** An organization mailbox's own platform alias (the first enabled one), else its permanent address. */
+function defaultSenderAddress(found: OrganizationMailboxRecord): string {
+  const domain = splitAddress(found.address)[1];
+  const alias = Object.values(asRecord(found.account.aliases))
+    .map(asRecord)
+    .find((entry) => entry.enabled === true && optionalId(entry.domainId) === found.domainId && typeof entry.name === 'string');
+  return alias ? `${String(alias.name).toLowerCase()}@${domain}` : found.address;
+}
+
+/** An organization mailbox send: `from` and `messageId` may be left to the gateway. */
+export type OrganizationMailboxSendContent = Omit<MailboxSendContent, 'from' | 'messageId'> & {
+  from?: MailboxSendContent['from'] | undefined;
+  messageId?: string | undefined;
+};
+
 /** The message part of a send request, without the owner's identifiers. */
 export type MailboxSendContent = Omit<CastMailboxSendInput, 'workspaceId' | 'agentId' | 'permanentAddress'>;
 
@@ -181,6 +196,130 @@ type OrganizationMailboxRecord = {
   marker: MailboxMarker;
   address: string;
 };
+
+export type OrganizationMailMessageSummary = {
+  id: string;
+  mailbox_id: string;
+  thread_id: string | null;
+  direction: 'inbound' | 'outbound';
+  from: string | null;
+  from_name: string | null;
+  to: string[];
+  cc: string[];
+  subject: string;
+  preview: string;
+  received_at: string | null;
+};
+
+export type OrganizationMailMessage = OrganizationMailMessageSummary & {
+  reply_to: string[];
+  text: string;
+  message_id: string | null;
+  in_reply_to: string | null;
+  references: string[];
+};
+
+export class MessageNotFoundError extends Error {
+  constructor() {
+    super('No such message in this mailbox');
+  }
+}
+
+export class InvalidMessageCursorError extends Error {
+  constructor() {
+    super('The cursor does not name a message of this mailbox');
+  }
+}
+
+const SUMMARY_PROPERTIES = ['id', 'threadId', 'mailboxIds', 'keywords', 'from', 'to', 'cc', 'subject', 'preview', 'receivedAt'] as const;
+const MESSAGE_PROPERTIES = [
+  ...SUMMARY_PROPERTIES, 'replyTo', 'messageId', 'inReplyTo', 'references', 'textBody', 'htmlBody', 'bodyValues',
+] as const;
+/** Larger bodies are cut; the API is for agents reading mail, not archiving it. */
+const MAX_TEXT_BODY_BYTES = 1024 * 1024;
+const OUTBOUND_ROLES = new Set(['drafts', 'sent']);
+
+/**
+ * Sent mail is the copy kept in Drafts or Sent of this account (this gateway
+ * imports outbound mail as a draft and submits it); everything else arrived.
+ */
+function messageDirection(email: Record<string, unknown>, roles: Map<string, string>): 'inbound' | 'outbound' {
+  if (asRecord(email.keywords).$draft === true) return 'outbound';
+  return Object.keys(asRecord(email.mailboxIds)).some((id) => OUTBOUND_ROLES.has(roles.get(id) ?? ''))
+    ? 'outbound'
+    : 'inbound';
+}
+
+function messageSummary(email: Record<string, unknown>, mailboxId: string, roles: Map<string, string>): OrganizationMailMessageSummary {
+  const from = Array.isArray(email.from) ? email.from.filter(isRecord)[0] : undefined;
+  return {
+    id: String(email.id),
+    mailbox_id: mailboxId,
+    thread_id: typeof email.threadId === 'string' ? email.threadId : null,
+    direction: messageDirection(email, roles),
+    from: typeof from?.email === 'string' ? from.email.toLowerCase() : null,
+    from_name: typeof from?.name === 'string' && from.name ? from.name : null,
+    to: addressList(email.to),
+    cc: addressList(email.cc),
+    subject: typeof email.subject === 'string' ? email.subject : '',
+    preview: typeof email.preview === 'string' ? email.preview : '',
+    received_at: typeof email.receivedAt === 'string' ? email.receivedAt : null,
+  };
+}
+
+function addressList(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [])
+    .filter(isRecord)
+    .map((address) => address.email)
+    .filter((email): email is string => typeof email === 'string')
+    .map((email) => email.toLowerCase());
+}
+
+/** JMAP gives message ids without brackets; the header form is what a reply sends back. */
+function angleAddress(value: string | null): string | null {
+  return value === null ? null : `<${value}>`;
+}
+
+function firstString(value: unknown): string | null {
+  const first = Array.isArray(value) ? value[0] : value;
+  return typeof first === 'string' ? first : null;
+}
+
+/** The text parts in order; an HTML-only message is reduced to its text. */
+function messageText(email: Record<string, unknown>): string {
+  const values = asRecord(email.bodyValues);
+  const parts = (Array.isArray(email.textBody) ? email.textBody : []).filter(isRecord);
+  return parts.map((part) => {
+    const value = asRecord(values[String(part.partId)]).value;
+    if (typeof value !== 'string') return '';
+    return part.type === 'text/html' ? htmlToText(value) : value;
+  }).filter(Boolean).join('\n\n');
+}
+
+function htmlToText(html: string): string {
+  return html
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/giu, '')
+    .replace(/<br\s*\/?>|<\/(p|div|li|tr|h[1-6])>/giu, '\n')
+    .replace(/<[^>]+>/gu, '')
+    .replace(/&nbsp;/gu, ' ')
+    .replace(/&lt;/gu, '<')
+    .replace(/&gt;/gu, '>')
+    .replace(/&quot;/gu, '"')
+    .replace(/&#39;/gu, "'")
+    .replace(/&amp;/gu, '&')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+}
+
+export function encodeMessageCursor(id: string): string {
+  return Buffer.from(`m:${id}`, 'utf8').toString('base64url');
+}
+
+function decodeMessageCursor(cursor: string): string {
+  const decoded = /^[A-Za-z0-9_-]{1,400}$/u.test(cursor) ? Buffer.from(cursor, 'base64url').toString('utf8') : '';
+  if (!/^m:[A-Za-z0-9_-]{1,255}$/u.test(decoded)) throw new InvalidMessageCursorError();
+  return decoded.slice(2);
+}
 
 /** Zero quotas: the account holds nothing, receives nothing and sends nothing. */
 const TOMBSTONE_QUOTAS = {
@@ -749,19 +888,139 @@ export class StalwartClient {
     return { address, destroyed: true };
   }
 
+  /**
+   * `beforeSubmit` runs once the mailbox is known to be the caller's and
+   * active, before anything is uploaded or queued (the hourly limit).
+   */
   async sendOrganizationMailbox(
-    input: MailboxSendContent & OrganizationMailboxRef,
+    input: OrganizationMailboxSendContent & OrganizationMailboxRef,
+    options: { beforeSubmit?: (marker: MailboxMarker) => Promise<void> } = {},
   ): Promise<SentCastMailboxMessage> {
-    const { owner, mailboxId, product, ...content } = input;
+    const { owner, mailboxId, product, from, messageId, ...content } = input;
     const session = await this.#session();
     const found = await this.#organizationMailbox(session.apiUrl, primaryAccountId(session), { owner, mailboxId, product });
     if (!found || found.marker.state !== 'active') throw new MailboxNotFoundError();
+    await options.beforeSubmit?.(found.marker);
+    const sender = from ?? {
+      address: defaultSenderAddress(found),
+      ...(found.marker.displayName ? { name: found.marker.displayName } : {}),
+    };
     return this.#sendFromMailbox({
       tenantName: organizationTenantName(owner),
       canonicalAddress: found.address,
       owner: 'Organization',
       mailbox: 'organization mailbox',
-    }, content);
+    }, {
+      ...content,
+      from: sender,
+      messageId: messageId ?? `<${randomUUID()}@${splitAddress(sender.address)[1]}>`,
+    });
+  }
+
+  /** Sets the mailbox's own hourly send cap, kept on its marker. */
+  async setOrganizationMailboxSendLimit(input: OrganizationMailboxRef & { sendsPerHour: number }): Promise<{ address: string; sendsPerHour: number }> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#organizationMailbox(session.apiUrl, admin, input);
+    if (!found || found.marker.state === 'destroyed') throw new MailboxNotFoundError();
+    const response = await this.#call(session.apiUrl, admin, 'x:Account/set', {
+      update: { [found.accountId]: { description: encodeMailboxMarker({ ...found.marker, sendsPerHour: input.sendsPerHour }) } },
+    });
+    assertNoSetFailures(response, 'Organization mailbox send limit');
+    return { address: found.address, sendsPerHour: input.sendsPerHour };
+  }
+
+  /**
+   * One page of the mailbox's messages, newest first. The cursor names the
+   * last message of the previous page, so mail that arrives meanwhile does
+   * not shift the next page. Every message is from this one account: the
+   * query runs in it and nowhere else.
+   */
+  async listOrganizationMailboxMessages(
+    input: OrganizationMailboxRef & { cursor?: string; limit: number },
+  ): Promise<{ messages: OrganizationMailMessageSummary[]; next_cursor: string | null }> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#readableOrganizationMailbox(session.apiUrl, admin, input);
+    const anchor = input.cursor === undefined ? undefined : decodeMessageCursor(input.cursor);
+    let query: Record<string, unknown>;
+    try {
+      query = await this.#standardCall(session.apiUrl, admin, found.accountId, 'Email/query', {
+        sort: [{ property: 'receivedAt', isAscending: false }],
+        collapseThreads: false,
+        limit: input.limit + 1,
+        ...(anchor ? { anchor, anchorOffset: 1 } : { position: 0 }),
+      }, [MAIL_CAPABILITY]);
+    } catch (error) {
+      if (anchor && error instanceof Error && error.message.includes('anchorNotFound')) throw new InvalidMessageCursorError();
+      throw error;
+    }
+    const ids = stringIds(query.ids);
+    const pageIds = ids.slice(0, input.limit);
+    if (pageIds.length === 0) return { messages: [], next_cursor: null };
+    const roles = await this.#mailboxRoles(session.apiUrl, admin, found.accountId);
+    const emails = await this.#emails(session.apiUrl, admin, found.accountId, pageIds, SUMMARY_PROPERTIES, false);
+    const byId = new Map(emails.map((email) => [String(email.id), email]));
+    const messages = pageIds
+      .map((id) => byId.get(id))
+      .filter((email): email is Record<string, unknown> => email !== undefined)
+      .map((email) => messageSummary(email, input.mailboxId, roles));
+    const last = pageIds.at(-1);
+    return { messages, next_cursor: ids.length > input.limit && last ? encodeMessageCursor(last) : null };
+  }
+
+  /** One message with its plain-text body and threading headers. */
+  async getOrganizationMailboxMessage(
+    input: OrganizationMailboxRef & { messageId: string },
+  ): Promise<OrganizationMailMessage> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#readableOrganizationMailbox(session.apiUrl, admin, input);
+    const [email] = await this.#emails(session.apiUrl, admin, found.accountId, [input.messageId], MESSAGE_PROPERTIES, true);
+    if (!email) throw new MessageNotFoundError();
+    const roles = await this.#mailboxRoles(session.apiUrl, admin, found.accountId);
+    return {
+      ...messageSummary(email, input.mailboxId, roles),
+      reply_to: addressList(email.replyTo),
+      text: messageText(email),
+      message_id: angleAddress(firstString(email.messageId)),
+      in_reply_to: angleAddress(firstString(email.inReplyTo)),
+      references: (Array.isArray(email.references) ? email.references : [])
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => `<${value}>`),
+    };
+  }
+
+  async #readableOrganizationMailbox(apiUrl: string, admin: string, input: OrganizationMailboxRef): Promise<OrganizationMailboxRecord> {
+    const found = await this.#organizationMailbox(apiUrl, admin, input);
+    // A retired mailbox keeps its mail and stays readable; a destroyed one has none.
+    if (!found || found.marker.state === 'destroyed') throw new MailboxNotFoundError();
+    return found;
+  }
+
+  async #mailboxRoles(apiUrl: string, admin: string, accountId: string): Promise<Map<string, string>> {
+    const response = await this.#standardCall(apiUrl, admin, accountId, 'Mailbox/get', { properties: ['id', 'role'] }, [MAIL_CAPABILITY]);
+    const roles = new Map<string, string>();
+    for (const mailbox of (Array.isArray(response.list) ? response.list : []).filter(isRecord)) {
+      if (typeof mailbox.id === 'string' && typeof mailbox.role === 'string') roles.set(mailbox.id, mailbox.role);
+    }
+    return roles;
+  }
+
+  async #emails(
+    apiUrl: string,
+    admin: string,
+    accountId: string,
+    ids: string[],
+    properties: readonly string[],
+    withBody: boolean,
+  ): Promise<Record<string, unknown>[]> {
+    const response = await this.#standardCall(apiUrl, admin, accountId, 'Email/get', {
+      ids,
+      properties,
+      ...(withBody ? { fetchTextBodyValues: true, maxBodyValueBytes: MAX_TEXT_BODY_BYTES } : {}),
+    }, [MAIL_CAPABILITY]);
+    return (Array.isArray(response.list) ? response.list : []).filter(isRecord);
   }
 
   #organizationAddress(input: { owner: Owner; mailboxId: string }): string {
