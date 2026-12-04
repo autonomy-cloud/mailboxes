@@ -5,10 +5,26 @@ import { ZodError } from 'zod';
 
 import {
   organizationMailboxEnsureSchema,
+  organizationMailboxMessageGetSchema,
+  organizationMailboxMessagesListSchema,
   organizationMailboxRetireSchema,
+  organizationMailboxSendLimitSchema,
   organizationMailboxSendSchema,
 } from '../cast-mailbox-api.js';
-import { InvalidMailboxOwnerError, MailboxAliasRefusedError, type StalwartClient } from '../stalwart-client.js';
+import {
+  IdempotencyKeyInFlightError,
+  MailboxIdempotencyKeyReusedError,
+  MailboxSendLimitError,
+  OrganizationMailboxSender,
+} from '../organization-mailboxes/send.js';
+import { MemoryMailboxStateStore, type MailboxStateStore } from '../organization-mailboxes/state-store.js';
+import {
+  InvalidMailboxOwnerError,
+  InvalidMessageCursorError,
+  MailboxAliasRefusedError,
+  MessageNotFoundError,
+  type StalwartClient,
+} from '../stalwart-client.js';
 import {
   AliasTakenError,
   MailboxDestroyedError,
@@ -33,7 +49,13 @@ import type { Product } from './templates.js';
 
 type OrganizationMailboxes = Pick<
   StalwartClient,
-  'ensureOrganizationMailbox' | 'retireOrganizationMailbox' | 'destroyOrganizationMailbox' | 'sendOrganizationMailbox'
+  | 'ensureOrganizationMailbox'
+  | 'retireOrganizationMailbox'
+  | 'destroyOrganizationMailbox'
+  | 'sendOrganizationMailbox'
+  | 'setOrganizationMailboxSendLimit'
+  | 'listOrganizationMailboxMessages'
+  | 'getOrganizationMailboxMessage'
 >;
 
 export type RouteHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => Promise<boolean>;
@@ -46,10 +68,17 @@ export type RouteHandler = (request: IncomingMessage, response: ServerResponse, 
 export function customerDomainRoutes(input: {
   customerDomains: CustomerDomains;
   mailboxes: OrganizationMailboxes;
+  /** Shared send idempotency and hourly counts; per process when absent. */
+  mailboxState?: MailboxStateStore;
   log?: (entry: Record<string, unknown>) => void;
 }): RouteHandler {
   const { customerDomains, mailboxes } = input;
   const { config } = customerDomains;
+  const sender = new OrganizationMailboxSender({
+    client: mailboxes,
+    state: input.mailboxState ?? new MemoryMailboxStateStore(),
+    defaultSendsPerHour: config.organizationMailboxes?.sendsPerHour ?? 20,
+  });
   const log = input.log ?? ((entry: Record<string, unknown>) => console.info(JSON.stringify(entry)));
   const processedEvents = new Map<string, number>();
 
@@ -141,12 +170,7 @@ export function customerDomainRoutes(input: {
       const product = authorizeProduct(request, response);
       if (!product) return true;
       const body = systemMailSendSchema.parse(await readJson(request));
-      const idempotencyHeader = request.headers['idempotency-key'];
-      if (idempotencyHeader !== undefined && (typeof idempotencyHeader !== 'string' ||
-        !/^[\x21-\x7e]{1,128}$/u.test(idempotencyHeader))) {
-        throw new RouteError(400, 'invalid_request', 'Idempotency-Key must be 1-128 visible ASCII characters');
-      }
-      const result = await customerDomains.systemMail.send(product, body, idempotencyHeader);
+      const result = await customerDomains.systemMail.send(product, body, idempotencyKey(request));
       log({
         level: 'info',
         event: 'system_mail.sent',
@@ -174,6 +198,7 @@ export function customerDomainRoutes(input: {
         product,
         displayName: body.display_name,
         aliases: body.aliases,
+        ...(body.sends_per_hour === undefined ? {} : { sendsPerHour: body.sends_per_hour }),
       }, (hostname) => customerDomains.agentDomainActive(owner, hostname));
       json(response, mailbox.created ? 201 : 200, mailbox);
       return true;
@@ -214,11 +239,58 @@ export function customerDomainRoutes(input: {
       if (!product) return true;
       const { tenant_id: tenantId, organization_id: organizationId, mailbox_id: mailboxId, ...content } =
         organizationMailboxSendSchema.parse(await readJson(request, 16 * 1024 * 1024));
-      json(response, 202, await mailboxes.sendOrganizationMailbox({
+      const result = await sender.send({
         owner: { tenantId, organizationId },
         mailboxId,
         product,
         ...content,
+      }, idempotencyKey(request));
+      log({
+        level: 'info',
+        event: 'organization_mailbox.sent',
+        product,
+        tenantId,
+        organizationId,
+        messageId: result.messageId,
+        externalRecipientCount: result.externalRecipientCount,
+      });
+      json(response, 202, result);
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/send-limit' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = organizationMailboxSendLimitSchema.parse(await readJson(request));
+      json(response, 200, await mailboxes.setOrganizationMailboxSendLimit({
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
+        mailboxId: body.mailbox_id,
+        product,
+        sendsPerHour: body.sends_per_hour,
+      }));
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/messages/list' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = organizationMailboxMessagesListSchema.parse(await readJson(request));
+      json(response, 200, await mailboxes.listOrganizationMailboxMessages({
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
+        mailboxId: body.mailbox_id,
+        product,
+        limit: body.limit,
+        ...(body.cursor === undefined ? {} : { cursor: body.cursor }),
+      }));
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/messages/get' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = organizationMailboxMessageGetSchema.parse(await readJson(request));
+      json(response, 200, await mailboxes.getOrganizationMailboxMessage({
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
+        mailboxId: body.mailbox_id,
+        product,
+        messageId: body.message_id,
       }));
       return true;
     }
@@ -255,6 +327,14 @@ export function customerDomainRoutes(input: {
   }
 }
 
+function idempotencyKey(request: IncomingMessage): string | undefined {
+  const header = request.headers['idempotency-key'];
+  if (header !== undefined && (typeof header !== 'string' || !/^[\x21-\x7e]{1,128}$/u.test(header))) {
+    throw new RouteError(400, 'invalid_request', 'Idempotency-Key must be 1-128 visible ASCII characters');
+  }
+  return header;
+}
+
 class RouteError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
     super(message);
@@ -285,6 +365,15 @@ function mapError(error: unknown): { status: number; code: string; message: stri
   if (error instanceof MailboxDestroyedError) return { status: 409, code: 'mailbox_destroyed', message: error.message };
   if (error instanceof AliasTakenError) return { status: 409, code: 'alias_taken', message: error.message };
   if (error instanceof SenderNotAllowedError) return { status: 422, code: 'sender_not_allowed', message: error.message };
+  if (error instanceof MessageNotFoundError) return { status: 404, code: 'message_not_found', message: error.message };
+  if (error instanceof InvalidMessageCursorError) return { status: 400, code: 'invalid_cursor', message: error.message };
+  if (error instanceof MailboxSendLimitError) {
+    return { status: 429, code: 'send_limit_reached', message: error.message, retryAfterSeconds: error.retryAfterSeconds };
+  }
+  if (error instanceof MailboxIdempotencyKeyReusedError) return { status: 422, code: 'idempotency_key_reused', message: error.message };
+  if (error instanceof IdempotencyKeyInFlightError) {
+    return { status: 409, code: 'idempotency_key_in_flight', message: error.message, retryAfterSeconds: 1 };
+  }
   return undefined;
 }
 

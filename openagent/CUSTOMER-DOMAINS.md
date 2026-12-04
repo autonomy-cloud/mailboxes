@@ -212,6 +212,9 @@ active and verified by SES; every other external-mail rule is unchanged.
 | `DOMAIN_USES_TOKEN` | unset | shared bearer alternative; with neither set the records provider answers 503 |
 | `DOMAIN_EVENTS_WEBHOOK_SECRET` | unset (503) | contract event signing secret(s), comma-separated; any one verifies, so a rotation adds the new secret here first |
 | `PRODUCT_SERVICE_TOKENS` | empty (503) | `town=<token> cast=<token>`, each ≥ 32 chars |
+| `MAILBOX_STATE_REDIS_URL` | unset (per process) | Valkey for organization-mailbox send idempotency and hourly limits, shared by replicas |
+| `MAILBOX_STATE_KEY_PREFIX` | `mail-gateway:` | key prefix in that Valkey |
+| `ORGANIZATION_MAILBOX_SENDS_PER_HOUR` | `20` | hourly send limit of a mailbox without its own |
 | `SYSTEM_MAIL_PROVIDER` | `disabled` | `ses` needs `SES_REGION`, `SES_ACCOUNT_ID`, `SES_CONFIGURATION_SET` |
 | `SES_TENANT_PREFIX` | `visca-org-` | SES tenant per organization |
 | `SYSTEM_MAIL_PLATFORM_FROM` | `noreply@send.visca.ai` | fallback sender; must be under `PLATFORM_DOMAINS`; its display name is always the product's |
