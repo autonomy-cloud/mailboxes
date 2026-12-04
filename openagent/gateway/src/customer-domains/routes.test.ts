@@ -7,6 +7,13 @@ import type { CustomerDomainsConfig } from '../config.js';
 import { FakeResolver, FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
 import { createCustomerDomains } from './index.js';
 import { customerDomainRoutes } from './routes.js';
+import {
+  AliasTakenError,
+  MailboxDestroyedError,
+  MailboxNotFoundError,
+  MailboxOwnedElsewhereError,
+  SenderNotAllowedError,
+} from '../organization-mailboxes/marker.js';
 
 const domainToken = 'd'.repeat(40);
 const townToken = 't'.repeat(40);
@@ -50,12 +57,28 @@ async function start() {
     mailboxes: {
       ensureOrganizationMailbox: async (input, aliasDomainActive) => {
         mailboxCalls.push(input);
+        const errors: Record<string, Error> = {
+          foreign: new MailboxOwnedElsewhereError(),
+          destroyed: new MailboxDestroyedError(),
+          alias: new AliasTakenError(),
+        };
+        const refusal = errors[input.mailboxId];
+        if (refusal) throw refusal;
         for (const alias of input.aliases) await aliasDomainActive(alias.split('@')[1] ?? '');
         return { accountId: 'a1', address: 'mbx-1@org-acme.agents.visca.ai', aliases: input.aliases, created: true, tenantId: 't1' };
       },
       retireOrganizationMailbox: async () => ({ address: 'x', retired: false }),
-      sendOrganizationMailbox: async () => {
-        throw new Error('not used');
+      destroyOrganizationMailbox: async (input) => {
+        mailboxCalls.push(input);
+        if (input.mailboxId === 'foreign') throw new MailboxNotFoundError();
+        return { address: 'x', destroyed: true };
+      },
+      sendOrganizationMailbox: async (input) => {
+        const errors: Record<string, Error> = {
+          missing: new MailboxNotFoundError(),
+          sender: new SenderNotAllowedError(),
+        };
+        throw errors[input.mailboxId] ?? new Error('not used');
       },
     },
     log: () => undefined,
@@ -264,5 +287,47 @@ describe('owner pair in product bodies (contract v1.5)', () => {
       body: { organization_id: 'org_acme', mailbox_id: 'm1', display_name: 'Sales', aliases: [] },
     });
     expect(mailbox.status).toBe(400);
+  });
+});
+
+describe('organization mailbox routes (product binding)', () => {
+  const owner = { tenant_id: 'default', organization_id: 'orgacme' };
+
+  it('passes the calling product to ensure and destroy', async () => {
+    const { call, mailboxCalls } = await start();
+    expect((await call('/v1/organization-mailboxes/ensure', {
+      token: castToken, body: { ...owner, mailbox_id: 'm1', display_name: 'Sales', aliases: [] },
+    })).status).toBe(201);
+    const destroyed = await call('/v1/organization-mailboxes/destroy', { token: townToken, body: { ...owner, mailbox_id: 'm1' } });
+    expect(destroyed.status).toBe(200);
+    expect(await destroyed.json()).toEqual({ address: 'x', destroyed: true });
+    expect(mailboxCalls).toEqual([
+      expect.objectContaining({ product: 'cast', mailboxId: 'm1' }),
+      expect.objectContaining({ product: 'town', mailboxId: 'm1' }),
+    ]);
+    expect((await call('/v1/organization-mailboxes/destroy', { body: { ...owner, mailbox_id: 'm1' } })).status).toBe(401);
+  });
+
+  it('answers typed errors', async () => {
+    const { call } = await start();
+    const cases: Array<[string, Record<string, unknown>, number, string]> = [
+      ['ensure', { mailbox_id: 'foreign', display_name: 'x', aliases: [] }, 409, 'mailbox_owned_elsewhere'],
+      ['ensure', { mailbox_id: 'destroyed', display_name: 'x', aliases: [] }, 409, 'mailbox_destroyed'],
+      ['ensure', { mailbox_id: 'alias', display_name: 'x', aliases: [] }, 409, 'alias_taken'],
+      ['destroy', { mailbox_id: 'foreign' }, 404, 'mailbox_not_found'],
+    ];
+    for (const [route, body, status, code] of cases) {
+      const response = await call(`/v1/organization-mailboxes/${route}`, { token: townToken, body: { ...owner, ...body } });
+      expect([route, body.mailbox_id, response.status]).toEqual([route, body.mailbox_id, status]);
+      expect(await response.json()).toMatchObject({ error: code });
+    }
+    const send = (mailbox_id: string) => call('/v1/organization-mailboxes/send', {
+      token: townToken,
+      body: { ...owner, mailbox_id, from: 'a@b.test', to: 'c@d.test', subject: 's', text: 't', messageId: '<m@d.test>' },
+    });
+    const missing = await send('missing');
+    expect([missing.status, ((await missing.json()) as { error: string }).error]).toEqual([404, 'mailbox_not_found']);
+    const sender = await send('sender');
+    expect([sender.status, ((await sender.json()) as { error: string }).error]).toEqual([422, 'sender_not_allowed']);
   });
 });

@@ -134,8 +134,8 @@ export class StalwartDomainUseStore implements DomainUseStore {
     const response = await this.#call('x:Tenant/set', {
       create: {
         organization: {
+          // The registry's Tenant has no description; sending one fails the create.
           name,
-          description: `Visca organization ${owner.organizationId} in tenant ${owner.tenantId}`,
           roles: { '@type': 'Default' },
           permissions: { '@type': 'Inherit' },
           quotas: {},
