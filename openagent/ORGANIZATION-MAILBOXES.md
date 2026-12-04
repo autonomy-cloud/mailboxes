@@ -51,6 +51,9 @@ can check. `direction` is `outbound` for the copy of mail this mailbox sent.
 ready to send back as `inReplyTo` / `references` on a reply. `text` is the
 plain-text parts (an HTML-only message reduced to text), cut at 1 MiB.
 
+Newest first is by the mail server's received time, which it keeps to the
+second: messages of the same second may come in either order.
+
 The cursor names the last message of the page, so mail arriving between pages
 does not shift them; a cursor whose message is gone is `400 invalid_cursor`
 (start again without one).
