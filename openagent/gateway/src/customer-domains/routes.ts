@@ -9,6 +9,13 @@ import {
   organizationMailboxSendSchema,
 } from '../cast-mailbox-api.js';
 import { InvalidMailboxOwnerError, MailboxAliasRefusedError, type StalwartClient } from '../stalwart-client.js';
+import {
+  AliasTakenError,
+  MailboxDestroyedError,
+  MailboxNotFoundError,
+  MailboxOwnedElsewhereError,
+  SenderNotAllowedError,
+} from '../organization-mailboxes/marker.js';
 import { parseDomainEvent, verifyDomainEventSignature } from './domain-service-client.js';
 import { domainUseRequestSchema, DomainUseConflictError } from './domain-uses.js';
 import { HostnameRefusedError, isOpaqueId } from './hostnames.js';
@@ -26,7 +33,7 @@ import type { Product } from './templates.js';
 
 type OrganizationMailboxes = Pick<
   StalwartClient,
-  'ensureOrganizationMailbox' | 'retireOrganizationMailbox' | 'sendOrganizationMailbox'
+  'ensureOrganizationMailbox' | 'retireOrganizationMailbox' | 'destroyOrganizationMailbox' | 'sendOrganizationMailbox'
 >;
 
 export type RouteHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => Promise<boolean>;
@@ -154,13 +161,17 @@ export function customerDomainRoutes(input: {
       json(response, 202, result);
       return true;
     }
+    // Organization mailboxes: each is bound to the product that created it,
+    // and a product's token reaches only its own (others answer 404).
     if (url.pathname === '/v1/organization-mailboxes/ensure' && request.method === 'POST') {
-      if (!authorizeProduct(request, response)) return true;
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
       const body = organizationMailboxEnsureSchema.parse(await readJson(request));
       const owner = { tenantId: body.tenant_id, organizationId: body.organization_id };
       const mailbox = await mailboxes.ensureOrganizationMailbox({
         owner,
         mailboxId: body.mailbox_id,
+        product,
         displayName: body.display_name,
         aliases: body.aliases,
       }, (hostname) => customerDomains.agentDomainActive(owner, hostname));
@@ -168,21 +179,45 @@ export function customerDomainRoutes(input: {
       return true;
     }
     if (url.pathname === '/v1/organization-mailboxes/retire' && request.method === 'POST') {
-      if (!authorizeProduct(request, response)) return true;
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
       const body = organizationMailboxRetireSchema.parse(await readJson(request));
       json(response, 200, await mailboxes.retireOrganizationMailbox({
         owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
         mailboxId: body.mailbox_id,
+        product,
       }));
       return true;
     }
+    if (url.pathname === '/v1/organization-mailboxes/destroy' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = organizationMailboxRetireSchema.parse(await readJson(request));
+      const result = await mailboxes.destroyOrganizationMailbox({
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
+        mailboxId: body.mailbox_id,
+        product,
+      });
+      log({
+        level: 'info',
+        event: 'organization_mailbox.destroyed',
+        product,
+        tenantId: body.tenant_id,
+        organizationId: body.organization_id,
+        destroyed: result.destroyed,
+      });
+      json(response, 200, result);
+      return true;
+    }
     if (url.pathname === '/v1/organization-mailboxes/send' && request.method === 'POST') {
-      if (!authorizeProduct(request, response)) return true;
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
       const { tenant_id: tenantId, organization_id: organizationId, mailbox_id: mailboxId, ...content } =
         organizationMailboxSendSchema.parse(await readJson(request, 16 * 1024 * 1024));
       json(response, 202, await mailboxes.sendOrganizationMailbox({
         owner: { tenantId, organizationId },
         mailboxId,
+        product,
         ...content,
       }));
       return true;
@@ -245,6 +280,11 @@ function mapError(error: unknown): { status: number; code: string; message: stri
   if (error instanceof OwnerIncompleteError) return { status: 422, code: 'owner_incomplete', message: error.message };
   if (error instanceof InvalidMailboxOwnerError) return { status: 422, code: 'invalid_owner', message: error.message };
   if (error instanceof MailboxAliasRefusedError) return { status: 409, code: 'alias_domain_not_active', message: error.message };
+  if (error instanceof MailboxNotFoundError) return { status: 404, code: 'mailbox_not_found', message: error.message };
+  if (error instanceof MailboxOwnedElsewhereError) return { status: 409, code: 'mailbox_owned_elsewhere', message: error.message };
+  if (error instanceof MailboxDestroyedError) return { status: 409, code: 'mailbox_destroyed', message: error.message };
+  if (error instanceof AliasTakenError) return { status: 409, code: 'alias_taken', message: error.message };
+  if (error instanceof SenderNotAllowedError) return { status: 422, code: 'sender_not_allowed', message: error.message };
   return undefined;
 }
 

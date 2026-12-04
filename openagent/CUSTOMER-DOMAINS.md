@@ -156,8 +156,12 @@ Idempotency-Key: <optional, 1-128 visible ASCII>
 
 POST /v1/organization-mailboxes/ensure  {tenant_id, organization_id, mailbox_id, display_name, aliases[]}
 POST /v1/organization-mailboxes/retire  {tenant_id, organization_id, mailbox_id}
+POST /v1/organization-mailboxes/destroy {tenant_id, organization_id, mailbox_id}
 POST /v1/organization-mailboxes/send    {tenant_id, organization_id, mailbox_id, from, to, cc, bcc, subject, text|html, messageId, …}
 ```
+
+Organization mailboxes are bound to the product that created them; the full
+contract, errors and destroy semantics are in `ORGANIZATION-MAILBOXES.md`.
 
 Templates and their variables (`templates.ts`; all URL variables https):
 
