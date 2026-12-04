@@ -1,6 +1,6 @@
 import type { Owner } from '../customer-domains/hostnames.js';
 import type { Product } from '../customer-domains/templates.js';
-import type { MailboxSendContent, SentCastMailboxMessage, StalwartClient } from '../stalwart-client.js';
+import type { OrganizationMailboxSendContent, SentCastMailboxMessage, StalwartClient } from '../stalwart-client.js';
 import { idempotencyFingerprint, type MailboxStateStore } from './state-store.js';
 
 export class MailboxSendLimitError extends Error {
@@ -21,7 +21,7 @@ export class MailboxIdempotencyKeyReusedError extends Error {
   }
 }
 
-export type OrganizationMailboxSend = MailboxSendContent & { owner: Owner; mailboxId: string; product: Product };
+export type OrganizationMailboxSend = OrganizationMailboxSendContent & { owner: Owner; mailboxId: string; product: Product };
 
 /**
  * Sends from an organization mailbox, at most once per `Idempotency-Key`

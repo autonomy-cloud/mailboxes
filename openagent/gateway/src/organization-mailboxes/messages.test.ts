@@ -193,3 +193,15 @@ describe('messages list and get', () => {
       .rejects.toBeInstanceOf(MailboxNotFoundError);
   });
 });
+
+describe('send defaults', () => {
+  it('sends from the mailbox’s own alias and name with a generated Message-ID when the caller gives neither', async () => {
+    const { client, sender } = await setup();
+    const sent = await sender.send({
+      owner, mailboxId: 'ada', product: 'town', to: [`bob@${domain}`], cc: [], bcc: [], subject: 'Hi', text: 'x', references: [], attachments: [],
+    });
+    expect(sent.messageId).toMatch(new RegExp(`^<[0-9a-f-]{36}@${domain.replaceAll('.', '\\.')}>$`));
+    const [received] = (await client.listOrganizationMailboxMessages({ owner, mailboxId: 'bob', product: 'town', limit: 1 })).messages;
+    expect(received).toMatchObject({ from: `ada@${domain}`, from_name: 'ada' });
+  });
+});

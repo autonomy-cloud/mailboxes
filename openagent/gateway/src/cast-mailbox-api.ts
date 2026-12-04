@@ -63,7 +63,7 @@ const mailboxSendContentShape = {
 function refineMailboxSendContent(
   value: {
     to: string[]; cc: string[]; bcc: string[]; text?: string | undefined; html?: string | undefined;
-    subject: string; messageId: string; inReplyTo?: string | undefined; references: string[];
+    subject: string; messageId?: string | undefined; inReplyTo?: string | undefined; references: string[];
   },
   context: z.core.$RefinementCtx,
 ): void {
@@ -133,11 +133,15 @@ export const organizationMailboxRetireSchema = z.object({
   mailbox_id: immutableId,
 }).strict();
 
+// An organization mailbox may leave out `from` (its own platform alias, or its
+// permanent address, with its display name) and `messageId` (generated).
 export const organizationMailboxSendSchema = z.object({
   tenant_id: organizationId,
   organization_id: organizationId,
   mailbox_id: immutableId,
   ...mailboxSendContentShape,
+  from: mailboxSendContentShape.from.optional(),
+  messageId: mailboxSendContentShape.messageId.optional(),
 }).strict().superRefine(refineMailboxSendContent);
 
 export const castCalendarEventSchema = z.object({

@@ -84,7 +84,7 @@ async function start() {
       sendOrganizationMailbox: async (input, options) => {
         if (input.mailboxId === 'limited') {
           await options?.beforeSubmit?.({ product: 'town', state: 'active', sendsPerHour: 1, displayName: 'x' });
-          return { accountId: 'a', emailId: 'e', submissionId: 's', messageId: input.messageId, externalRecipientCount: 0 };
+          return { accountId: 'a', emailId: 'e', submissionId: 's', messageId: input.messageId ?? '<m@x>', externalRecipientCount: 0 };
         }
         const errors: Record<string, Error> = {
           missing: new MailboxNotFoundError(),

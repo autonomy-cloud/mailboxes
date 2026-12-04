@@ -102,6 +102,21 @@ export type CustomerSenderCheck = (
   tenantId: string,
 ) => Promise<boolean>;
 
+/** An organization mailbox's own platform alias (the first enabled one), else its permanent address. */
+function defaultSenderAddress(found: OrganizationMailboxRecord): string {
+  const domain = splitAddress(found.address)[1];
+  const alias = Object.values(asRecord(found.account.aliases))
+    .map(asRecord)
+    .find((entry) => entry.enabled === true && optionalId(entry.domainId) === found.domainId && typeof entry.name === 'string');
+  return alias ? `${String(alias.name).toLowerCase()}@${domain}` : found.address;
+}
+
+/** An organization mailbox send: `from` and `messageId` may be left to the gateway. */
+export type OrganizationMailboxSendContent = Omit<MailboxSendContent, 'from' | 'messageId'> & {
+  from?: MailboxSendContent['from'] | undefined;
+  messageId?: string | undefined;
+};
+
 /** The message part of a send request, without the owner's identifiers. */
 export type MailboxSendContent = Omit<CastMailboxSendInput, 'workspaceId' | 'agentId' | 'permanentAddress'>;
 
@@ -878,20 +893,28 @@ export class StalwartClient {
    * active, before anything is uploaded or queued (the hourly limit).
    */
   async sendOrganizationMailbox(
-    input: MailboxSendContent & OrganizationMailboxRef,
+    input: OrganizationMailboxSendContent & OrganizationMailboxRef,
     options: { beforeSubmit?: (marker: MailboxMarker) => Promise<void> } = {},
   ): Promise<SentCastMailboxMessage> {
-    const { owner, mailboxId, product, ...content } = input;
+    const { owner, mailboxId, product, from, messageId, ...content } = input;
     const session = await this.#session();
     const found = await this.#organizationMailbox(session.apiUrl, primaryAccountId(session), { owner, mailboxId, product });
     if (!found || found.marker.state !== 'active') throw new MailboxNotFoundError();
     await options.beforeSubmit?.(found.marker);
+    const sender = from ?? {
+      address: defaultSenderAddress(found),
+      ...(found.marker.displayName ? { name: found.marker.displayName } : {}),
+    };
     return this.#sendFromMailbox({
       tenantName: organizationTenantName(owner),
       canonicalAddress: found.address,
       owner: 'Organization',
       mailbox: 'organization mailbox',
-    }, content);
+    }, {
+      ...content,
+      from: sender,
+      messageId: messageId ?? `<${randomUUID()}@${splitAddress(sender.address)[1]}>`,
+    });
   }
 
   /** Sets the mailbox's own hourly send cap, kept on its marker. */
