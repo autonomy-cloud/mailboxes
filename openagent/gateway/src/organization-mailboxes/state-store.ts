@@ -22,11 +22,16 @@ export interface MailboxStateStore {
   complete(key: string, claim: string, result: unknown): Promise<void>;
   /** Frees `key` after a failed send, only if `claim` still holds it. */
   release(key: string, claim: string): Promise<void>;
-  /** Counts one send against `limit` in the current clock hour. */
-  takeHourly(key: string, limit: number): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number }>;
+  /**
+   * Counts `weight` against every bucket's `limit` in the current clock hour,
+   * all or none: when any bucket would pass its limit, nothing is counted.
+   */
+  takeHourly(buckets: readonly HourlyBucket[]): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number; key: string }>;
   readonly shared: boolean;
   close(): Promise<void>;
 }
+
+export type HourlyBucket = { key: string; limit: number; weight: number };
 
 export type IdempotencyClaim =
   | { kind: 'claimed'; claim: string }
@@ -86,16 +91,19 @@ export class MemoryMailboxStateStore implements MailboxStateStore {
     if (this.#entries.get(key)?.entry.claim === claim) this.#entries.delete(key);
   }
 
-  async takeHourly(key: string, limit: number): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number }> {
+  async takeHourly(buckets: readonly HourlyBucket[]): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number; key: string }> {
     const now = this.#now();
     const hour = Math.floor(now / (HOUR_SECONDS * 1_000));
     if (this.#windows.size > 50_000) {
       for (const [windowKey, window] of this.#windows) if (window.hour !== hour) this.#windows.delete(windowKey);
     }
-    const window = this.#windows.get(key);
-    const count = window?.hour === hour ? window.count : 0;
-    if (count >= limit) return { ok: false, retryAfterSeconds: secondsToNextHour(now) };
-    this.#windows.set(key, { hour, count: count + 1 });
+    const counted = (key: string) => {
+      const window = this.#windows.get(key);
+      return window?.hour === hour ? window.count : 0;
+    };
+    const full = buckets.find((bucket) => counted(bucket.key) + bucket.weight > bucket.limit);
+    if (full) return { ok: false, retryAfterSeconds: secondsToNextHour(now), key: full.key };
+    for (const bucket of buckets) this.#windows.set(bucket.key, { hour, count: counted(bucket.key) + bucket.weight });
     return { ok: true };
   }
 
@@ -119,13 +127,19 @@ export class RedisMailboxStateStore implements MailboxStateStore {
   }
 
   static fromUrl(url: string, prefix?: string): RedisMailboxStateStore {
-    return new RedisMailboxStateStore(new Redis(url, {
+    const redis = new Redis(url, {
       lazyConnect: false,
       maxRetriesPerRequest: 2,
       connectTimeout: 5_000,
       commandTimeout: 3_000,
       enableOfflineQueue: true,
-    }), prefix);
+    });
+    // Without a listener a connection error is an unhandled 'error' event and
+    // ends the process; commands still fail on their own and are answered 5xx.
+    redis.on('error', (error: Error) => {
+      console.warn(JSON.stringify({ level: 'warn', event: 'mailbox_state.redis_error', message: error.message }));
+    });
+    return new RedisMailboxStateStore(redis, prefix);
   }
 
   async claim(key: string, fingerprint: string): Promise<IdempotencyClaim> {
@@ -171,22 +185,28 @@ export class RedisMailboxStateStore implements MailboxStateStore {
     );
   }
 
-  async takeHourly(key: string, limit: number): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number }> {
+  async takeHourly(buckets: readonly HourlyBucket[]): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number; key: string }> {
     const now = this.#now();
     const hour = Math.floor(now / (HOUR_SECONDS * 1_000));
-    // Count only when under the limit, so refused attempts do not extend the wait.
-    const counted = await this.#redis.eval(
-      `local count = tonumber(redis.call('GET', KEYS[1]) or '0')
-       if count >= tonumber(ARGV[1]) then return -1 end
-       count = redis.call('INCR', KEYS[1])
-       if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end
-       return count`,
-      1,
-      this.#key('rate', `${key}:${hour}`),
-      String(limit),
+    // All or none, in one script: refused attempts count nothing.
+    const full = await this.#redis.eval(
+      `for i, key in ipairs(KEYS) do
+         local count = tonumber(redis.call('GET', key) or '0')
+         if count + tonumber(ARGV[i * 2]) > tonumber(ARGV[i * 2 - 1]) then return i end
+       end
+       for i, key in ipairs(KEYS) do
+         redis.call('INCRBY', key, ARGV[i * 2])
+         redis.call('EXPIRE', key, ARGV[#ARGV])
+       end
+       return 0`,
+      buckets.length,
+      ...buckets.map((bucket) => this.#key('rate', `${bucket.key}:${hour}`)),
+      ...buckets.flatMap((bucket) => [String(bucket.limit), String(bucket.weight)]),
       String(HOUR_SECONDS + 60),
     );
-    return Number(counted) < 0 ? { ok: false, retryAfterSeconds: secondsToNextHour(now) } : { ok: true };
+    const index = Number(full);
+    const bucket = index > 0 ? buckets[index - 1] : undefined;
+    return bucket ? { ok: false, retryAfterSeconds: secondsToNextHour(now), key: bucket.key } : { ok: true };
   }
 
   async close(): Promise<void> {

@@ -215,6 +215,10 @@ active and verified by SES; every other external-mail rule is unchanged.
 | `MAILBOX_STATE_REDIS_URL` | unset (per process) | Valkey for organization-mailbox send idempotency and hourly limits, shared by replicas |
 | `MAILBOX_STATE_KEY_PREFIX` | `mail-gateway:` | key prefix in that Valkey |
 | `ORGANIZATION_MAILBOX_SENDS_PER_HOUR` | `20` | hourly send limit of a mailbox without its own |
+| `ORGANIZATION_MAILBOX_MAX_SENDS_PER_HOUR` | `100` | highest hourly send limit a product may set |
+| `ORGANIZATION_MAILBOX_RECIPIENTS_PER_HOUR` | `200` | recipients one mailbox may reach per hour |
+| `ORGANIZATION_MAILBOX_MAX_RECIPIENTS` | `20` | recipients per message |
+| `ORGANIZATION_MAILBOX_RECIPIENT_SCOPES` | every product `organization` | `<product>=organization\|server`: whose mailboxes on this server a product's mailboxes may mail |
 | `SYSTEM_MAIL_PROVIDER` | `disabled` | `ses` needs `SES_REGION`, `SES_ACCOUNT_ID`, `SES_CONFIGURATION_SET` |
 | `SES_TENANT_PREFIX` | `visca-org-` | SES tenant per organization |
 | `SYSTEM_MAIL_PLATFORM_FROM` | `noreply@send.visca.ai` | fallback sender; must be under `PLATFORM_DOMAINS`; its display name is always the product's |

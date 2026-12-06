@@ -2,17 +2,28 @@ import { describe, expect, it } from 'vitest';
 
 import { InvalidMessageCursorError, MessageNotFoundError, StalwartClient } from '../stalwart-client.js';
 import { FakeStalwart, testConfig } from './fake-stalwart.test-support.js';
-import { MailboxNotFoundError } from './marker.js';
+import { MailboxNotFoundError, RecipientLimitError, RecipientOutsideScopeError, SenderNotAllowedError } from './marker.js';
 import {
   IdempotencyKeyInFlightError,
   MailboxIdempotencyKeyReusedError,
   MailboxSendLimitError,
   OrganizationMailboxSender,
   type OrganizationMailboxSend,
+  type SendLimits,
 } from './send.js';
 import { MemoryMailboxStateStore } from './state-store.js';
 
 const owner = { tenantId: 'default', organizationId: 'orgacme' };
+
+function limits(sendsPerHour: number, overrides: Partial<SendLimits> = {}): SendLimits {
+  return {
+    sendsPerHour,
+    recipientsPerHour: 1_000,
+    maxRecipients: 20,
+    recipientScopes: { town: 'organization', cast: 'organization', mail: 'organization' },
+    ...overrides,
+  };
+}
 const domain = 'org-orgacme-default.agents.visca.test';
 
 async function setup(defaultSendsPerHour = 100) {
@@ -20,7 +31,7 @@ async function setup(defaultSendsPerHour = 100) {
   const client = new StalwartClient(testConfig, fake.fetch);
   let now = Date.parse('2026-12-04T10:00:00Z');
   const state = new MemoryMailboxStateStore(() => now);
-  const sender = new OrganizationMailboxSender({ client, state, defaultSendsPerHour });
+  const sender = new OrganizationMailboxSender({ client, state, limits: limits(defaultSendsPerHour) });
   const ensure = (mailboxId: string, alias: string, sendsPerHour?: number) =>
     client.ensureOrganizationMailbox({
       owner, mailboxId, product: 'town', displayName: alias, aliases: [`${alias}@${domain}`],
@@ -69,7 +80,7 @@ describe('send idempotency', () => {
         },
       },
       state,
-      defaultSendsPerHour: 100,
+      limits: limits(100),
     });
     const message = mail();
     const first = slow.send(message, 'k1');
@@ -205,3 +216,49 @@ describe('send defaults', () => {
     expect(received).toMatchObject({ from: `ada@${domain}`, from_name: 'ada' });
   });
 });
+
+describe('recipient scope and limits', () => {
+  it('keeps an organization mailbox to its own organization unless the product is server-wide', async () => {
+    const { client, sender, mail } = await setup();
+    await client.ensureOrganizationMailbox({
+      owner: { tenantId: 'default', organizationId: 'orgother' }, mailboxId: 'eve', product: 'town', displayName: 'eve',
+      aliases: ['eve@org-orgother-default.agents.visca.test'],
+    }, async () => true);
+    const toOther = mail({ to: ['eve@org-orgother-default.agents.visca.test'] });
+    await expect(sender.send(toOther)).rejects.toBeInstanceOf(RecipientOutsideScopeError);
+
+    const serverWide = new OrganizationMailboxSender({
+      client, state: new MemoryMailboxStateStore(),
+      limits: limits(100, { recipientScopes: { town: 'server', cast: 'organization', mail: 'organization' } }),
+    });
+    await expect(serverWide.send(toOther)).resolves.toBeDefined();
+  });
+
+  it('refuses more recipients per message than the cap', async () => {
+    const { client } = await setup();
+    const capped = new OrganizationMailboxSender({ client, state: new MemoryMailboxStateStore(), limits: limits(100, { maxRecipients: 1 }) });
+    await expect(capped.send(mailFrom('ada', [`bob@${domain}`, `ada@${domain}`]))).rejects.toBeInstanceOf(RecipientLimitError);
+    await expect(capped.send(mailFrom('ada', [`bob@${domain}`]))).resolves.toBeDefined();
+  });
+
+  it('counts only accepted sends, and recipients per hour', async () => {
+    const { client } = await setup();
+    const state = new MemoryMailboxStateStore();
+    const tight = new OrganizationMailboxSender({ client, state, limits: limits(2, { recipientsPerHour: 3 }) });
+    // Refused before the limit is taken: neither counts.
+    await expect(tight.send(mailFrom('ada', ['eve@org-orgother-default.agents.visca.test']))).rejects.toThrow();
+    await expect(tight.send({ ...mailFrom('ada', [`bob@${domain}`]), from: { address: `bob@${domain}` } })).rejects.toBeInstanceOf(SenderNotAllowedError);
+    await expect(tight.send(mailFrom('ada', [`bob@${domain}`, `ada@${domain}`]))).resolves.toBeDefined();
+    // Two recipients counted; two more would pass three.
+    await expect(tight.send(mailFrom('ada', [`bob@${domain}`, `ada@${domain}`]))).rejects.toBeInstanceOf(MailboxSendLimitError);
+    await expect(tight.send(mailFrom('ada', [`bob@${domain}`]))).resolves.toBeDefined();
+    await expect(tight.send(mailFrom('ada', [`bob@${domain}`]))).rejects.toBeInstanceOf(MailboxSendLimitError);
+  });
+});
+
+function mailFrom(mailboxId: string, to: string[]): OrganizationMailboxSend {
+  return {
+    owner, mailboxId, product: 'town', from: { address: `${mailboxId}@${domain}` }, to, cc: [], bcc: [],
+    subject: 's', text: 't', references: [], attachments: [],
+  };
+}

@@ -58,6 +58,19 @@ The cursor names the last message of the page, so mail arriving between pages
 does not shift them; a cursor whose message is gone is `400 invalid_cursor`
 (start again without one).
 
+## Who a mailbox may mail
+
+- **Outside this mail server:** refused while external delivery is off (the
+  default), as for every mailbox.
+- **On this server:** a product's organization mailboxes may mail only
+  addresses of their own organization (its platform domain and its agent
+  domains), unless `ORGANIZATION_MAILBOX_RECIPIENT_SCOPES` gives that product
+  `server` (`town=organization cast=server`; unnamed products are
+  `organization`). Others answer `403 recipient_outside_organization`, before
+  anything is counted, uploaded or queued.
+- **Per message:** at most `ORGANIZATION_MAILBOX_MAX_RECIPIENTS` (default 20)
+  distinct addresses across to, cc and bcc; more is `422 recipient_limit_exceeded`.
+
 ## Send idempotency and limits
 
 With an `Idempotency-Key` (1–128 visible ASCII), scoped to (product,
@@ -69,10 +82,18 @@ organization, mailbox):
   with `Retry-After: 1` (retry with the same key);
 - a failed send frees the key.
 
-Each mailbox has an hourly send limit: its own (`ensure` `sends_per_hour` or
-`send-limit`, kept on the account) or `ORGANIZATION_MAILBOX_SENDS_PER_HOUR`
-(default 20). It counts sends per clock hour; replays are not counted. Past it,
-`429 send_limit_reached` with `Retry-After` (seconds to the next hour).
+Each mailbox has two hourly limits, counted per clock hour, both or neither:
+
+- **Messages:** its own limit (`ensure` `sends_per_hour` or `send-limit`, kept
+  on the account, at most `ORGANIZATION_MAILBOX_MAX_SENDS_PER_HOUR`, default
+  100; higher is `422 send_limit_too_high`) or `ORGANIZATION_MAILBOX_SENDS_PER_HOUR`
+  (default 20).
+- **Recipients:** `ORGANIZATION_MAILBOX_RECIPIENTS_PER_HOUR` (default 200)
+  distinct addresses reached, every message's to, cc and bcc together.
+
+Only a send that passed every sender and recipient check is counted, and
+replays are not. Past either limit, `429 send_limit_reached` with
+`Retry-After` (seconds to the next hour).
 
 Both live in Valkey when `MAILBOX_STATE_REDIS_URL` (`redis://` or `rediss://`)
 is set, so every gateway replica sees the same keys and counts. Without it they
@@ -96,8 +117,8 @@ zero quotas, marked `state=destroyed`. So:
   same id answers `409 mailbox_destroyed`;
 - aliases are freed and another mailbox may take them;
 - repeating `destroy` answers `destroyed: true` again;
-- a mailbox that never existed answers `destroyed: false` when its
-  organization has no mail domain yet, and is tombstoned otherwise.
+- a mailbox that never existed answers `destroyed: false` and leaves nothing
+  behind, so no product can reserve another product's id by destroying it.
 
 ## Errors
 
@@ -117,7 +138,10 @@ zero quotas, marked `state=destroyed`. So:
 | 409 | `alias_domain_not_active` | An alias domain is not an active agent domain of the organization |
 | 422 | `invalid_owner` | `tenant_id`/`organization_id` cannot form a mail domain label |
 | 422 | `sender_not_allowed` | `from` is not an enabled address of this mailbox |
-| 403 | `external_*` | A recipient outside the mail server is refused (external delivery is off by default) |
+| 403 | `external_*` | A recipient outside the mail server is refused (external delivery is off by default); `recipients` lists refused addresses where there are some |
+| 403 | `recipient_outside_organization` | A recipient on this server is outside the product's recipient scope |
+| 422 | `recipient_limit_exceeded` | More recipients on one message than the cap |
+| 422 | `send_limit_too_high` | `sends_per_hour` above the ceiling |
 | 503 | `service_not_configured` | No product tokens |
 
 ## Tests

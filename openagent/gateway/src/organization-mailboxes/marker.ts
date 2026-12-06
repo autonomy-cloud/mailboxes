@@ -100,3 +100,24 @@ export class SenderNotAllowedError extends Error {
     super('The sender is not an enabled address of this mailbox');
   }
 }
+
+/** A recipient's mailbox is on this server but outside the sender's allowed scope. */
+export class RecipientOutsideScopeError extends Error {
+  constructor() {
+    super('A recipient is outside the organization this mailbox may mail');
+  }
+}
+
+/** More recipients on one message than an organization mailbox may send to. */
+export class RecipientLimitError extends Error {
+  constructor(readonly limit: number) {
+    super(`A message from an organization mailbox can have at most ${limit} recipients`);
+  }
+}
+
+/** A product asked for an hourly send limit above the gateway's ceiling. */
+export class SendLimitTooHighError extends Error {
+  constructor(readonly limit: number) {
+    super(`A mailbox's hourly send limit can be at most ${limit}`);
+  }
+}

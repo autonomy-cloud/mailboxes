@@ -1,3 +1,4 @@
+import type { RecipientScope } from '../config.js';
 import type { Owner } from '../customer-domains/hostnames.js';
 import type { Product } from '../customer-domains/templates.js';
 import type { OrganizationMailboxSendContent, SentCastMailboxMessage, StalwartClient } from '../stalwart-client.js';
@@ -31,22 +32,26 @@ export type OrganizationMailboxSend = OrganizationMailboxSendContent & { owner: 
  *   first answer is given again; another body under it is refused; while the
  *   first request is still running, a repeat is told to retry. A failed send
  *   frees the key.
- * - The limit is the mailbox's own (`send-limit`) or the default, counted
- *   per clock hour in the shared store. Replays are not counted.
+ * - The limits, counted per clock hour in the shared store and only for a
+ *   send that passed every sender and recipient check: the mailbox's own
+ *   messages per hour (`send-limit`, else the default) and the recipients it
+ *   reaches per hour. Replays are not counted.
+ * - Recipients are limited per message and, by product, to the sender's own
+ *   organization unless the product's scope is `server`.
  */
 export class OrganizationMailboxSender {
   readonly #client: Pick<StalwartClient, 'sendOrganizationMailbox'>;
   readonly #state: MailboxStateStore;
-  readonly #defaultSendsPerHour: number;
+  readonly #limits: SendLimits;
 
   constructor(input: {
     client: Pick<StalwartClient, 'sendOrganizationMailbox'>;
     state: MailboxStateStore;
-    defaultSendsPerHour: number;
+    limits: SendLimits;
   }) {
     this.#client = input.client;
     this.#state = input.state;
-    this.#defaultSendsPerHour = input.defaultSendsPerHour;
+    this.#limits = input.limits;
   }
 
   async send(request: OrganizationMailboxSend, idempotencyKey?: string): Promise<SentCastMailboxMessage> {
@@ -75,13 +80,30 @@ export class OrganizationMailboxSender {
   }
 
   async #send(request: OrganizationMailboxSend): Promise<SentCastMailboxMessage> {
-    const { owner, mailboxId } = request;
+    const { owner, mailboxId, product } = request;
+    const mailbox = `${owner.tenantId}\n${owner.organizationId}\n${mailboxId}`;
     return this.#client.sendOrganizationMailbox(request, {
-      beforeSubmit: async (marker) => {
-        const limit = marker.sendsPerHour ?? this.#defaultSendsPerHour;
-        const taken = await this.#state.takeHourly(`${owner.tenantId}\n${owner.organizationId}\n${mailboxId}`, limit);
+      recipientScope: this.#limits.recipientScopes[product],
+      maxRecipients: this.#limits.maxRecipients,
+      // Only a send that passed every sender and recipient check is counted.
+      beforeSubmit: async (marker, recipientCount) => {
+        const taken = await this.#state.takeHourly([
+          { key: `messages\n${mailbox}`, limit: marker.sendsPerHour ?? this.#limits.sendsPerHour, weight: 1 },
+          { key: `recipients\n${mailbox}`, limit: this.#limits.recipientsPerHour, weight: recipientCount },
+        ]);
         if (!taken.ok) throw new MailboxSendLimitError(taken.retryAfterSeconds);
       },
     });
   }
 }
+
+/** The gateway's send limits for organization mailboxes (config `organizationMailboxes`). */
+export type SendLimits = {
+  /** Messages per hour for a mailbox without its own limit. */
+  sendsPerHour: number;
+  /** Recipients per hour, every mailbox. */
+  recipientsPerHour: number;
+  /** Recipients per message. */
+  maxRecipients: number;
+  recipientScopes: Readonly<Record<Product, RecipientScope>>;
+};

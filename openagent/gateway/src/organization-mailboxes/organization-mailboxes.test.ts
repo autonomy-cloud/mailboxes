@@ -144,13 +144,14 @@ describe('destroy', () => {
     })).rejects.toBeInstanceOf(MailboxNotFoundError);
   });
 
-  it('succeeds for a mailbox that never existed, tombstoning it only in a provisioned organization', async () => {
+  it('succeeds for a mailbox that never existed and leaves nothing that blocks another product', async () => {
     const { fake, client, ensure } = setup();
     await expect(client.destroyOrganizationMailbox({ owner: { tenantId: 'default', organizationId: 'orgnone' }, mailboxId: 'm1', product: 'town' }))
       .resolves.toMatchObject({ destroyed: false });
     await ensure('m1');
     await expect(client.destroyOrganizationMailbox({ owner, mailboxId: 'm9', product: 'town' }))
-      .resolves.toMatchObject({ destroyed: true });
-    expect(decodeMailboxMarker(fake.accountByAddress(`mbx-m9@${domain}`)?.description)?.state).toBe('destroyed');
+      .resolves.toMatchObject({ destroyed: false });
+    expect(fake.accountByAddress(`mbx-m9@${domain}`)).toBeUndefined();
+    await expect(ensure('m9', 'cast')).resolves.toMatchObject({ created: true });
   });
 });

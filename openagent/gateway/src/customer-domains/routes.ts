@@ -19,6 +19,7 @@ import {
 } from '../organization-mailboxes/send.js';
 import { MemoryMailboxStateStore, type MailboxStateStore } from '../organization-mailboxes/state-store.js';
 import {
+  ExternalMailRefusedError,
   InvalidMailboxOwnerError,
   InvalidMessageCursorError,
   MailboxAliasRefusedError,
@@ -30,6 +31,9 @@ import {
   MailboxDestroyedError,
   MailboxNotFoundError,
   MailboxOwnedElsewhereError,
+  RecipientLimitError,
+  RecipientOutsideScopeError,
+  SendLimitTooHighError,
   SenderNotAllowedError,
 } from '../organization-mailboxes/marker.js';
 import { parseDomainEvent, verifyDomainEventSignature } from './domain-service-client.js';
@@ -74,11 +78,22 @@ export function customerDomainRoutes(input: {
 }): RouteHandler {
   const { customerDomains, mailboxes } = input;
   const { config } = customerDomains;
+  const limits = config.organizationMailboxes;
+  const maxSendsPerHour = limits?.maxSendsPerHour ?? 100;
   const sender = new OrganizationMailboxSender({
     client: mailboxes,
     state: input.mailboxState ?? new MemoryMailboxStateStore(),
-    defaultSendsPerHour: config.organizationMailboxes?.sendsPerHour ?? 20,
+    limits: {
+      sendsPerHour: limits?.sendsPerHour ?? 20,
+      recipientsPerHour: limits?.recipientsPerHour ?? 200,
+      maxRecipients: limits?.maxRecipients ?? 20,
+      recipientScopes: limits?.recipientScopes ?? { town: 'organization', cast: 'organization', mail: 'organization' },
+    },
   });
+  const checkedSendLimit = (value: number | undefined) => {
+    if (value !== undefined && value > maxSendsPerHour) throw new SendLimitTooHighError(maxSendsPerHour);
+    return value;
+  };
   const log = input.log ?? ((entry: Record<string, unknown>) => console.info(JSON.stringify(entry)));
   const processedEvents = new Map<string, number>();
 
@@ -88,7 +103,7 @@ export function customerDomainRoutes(input: {
     } catch (error) {
       const mapped = mapError(error);
       if (!mapped) throw error;
-      json(response, mapped.status, { error: mapped.code, message: mapped.message },
+      json(response, mapped.status, { error: mapped.code, message: mapped.message, ...mapped.extra },
         mapped.retryAfterSeconds ? { 'Retry-After': String(mapped.retryAfterSeconds) } : {});
       return true;
     }
@@ -191,6 +206,7 @@ export function customerDomainRoutes(input: {
       const product = authorizeProduct(request, response);
       if (!product) return true;
       const body = organizationMailboxEnsureSchema.parse(await readJson(request));
+      checkedSendLimit(body.sends_per_hour);
       const owner = { tenantId: body.tenant_id, organizationId: body.organization_id };
       const mailbox = await mailboxes.ensureOrganizationMailbox({
         owner,
@@ -261,6 +277,7 @@ export function customerDomainRoutes(input: {
       const product = authorizeProduct(request, response);
       if (!product) return true;
       const body = organizationMailboxSendLimitSchema.parse(await readJson(request));
+      checkedSendLimit(body.sends_per_hour);
       json(response, 200, await mailboxes.setOrganizationMailboxSendLimit({
         owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
         mailboxId: body.mailbox_id,
@@ -341,7 +358,9 @@ class RouteError extends Error {
   }
 }
 
-function mapError(error: unknown): { status: number; code: string; message: string; retryAfterSeconds?: number } | undefined {
+function mapError(error: unknown): {
+  status: number; code: string; message: string; retryAfterSeconds?: number; extra?: Record<string, unknown>;
+} | undefined {
   if (error instanceof RouteError) return { status: error.status, code: error.code, message: error.message };
   if (error instanceof ZodError) {
     return { status: 400, code: 'invalid_request', message: 'Request body does not match the API contract' };
@@ -365,6 +384,16 @@ function mapError(error: unknown): { status: number; code: string; message: stri
   if (error instanceof MailboxDestroyedError) return { status: 409, code: 'mailbox_destroyed', message: error.message };
   if (error instanceof AliasTakenError) return { status: 409, code: 'alias_taken', message: error.message };
   if (error instanceof SenderNotAllowedError) return { status: 422, code: 'sender_not_allowed', message: error.message };
+  if (error instanceof RecipientOutsideScopeError) return { status: 403, code: 'recipient_outside_organization', message: error.message };
+  if (error instanceof RecipientLimitError) return { status: 422, code: 'recipient_limit_exceeded', message: error.message };
+  if (error instanceof SendLimitTooHighError) return { status: 422, code: 'send_limit_too_high', message: error.message };
+  // As the server's own handler answers it: the code, never the addresses.
+  if (error instanceof ExternalMailRefusedError) {
+    return {
+      status: 403, code: error.code, message: error.message,
+      ...(error.recipients.length > 0 ? { extra: { recipients: error.recipients } } : {}),
+    };
+  }
   if (error instanceof MessageNotFoundError) return { status: 404, code: 'message_not_found', message: error.message };
   if (error instanceof InvalidMessageCursorError) return { status: 400, code: 'invalid_cursor', message: error.message };
   if (error instanceof MailboxSendLimitError) {

@@ -7,12 +7,13 @@ import type { CustomerDomainsConfig } from '../config.js';
 import { FakeResolver, FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
 import { createCustomerDomains } from './index.js';
 import { customerDomainRoutes } from './routes.js';
-import { MessageNotFoundError } from '../stalwart-client.js';
+import { ExternalMailDisabledError, MessageNotFoundError } from '../stalwart-client.js';
 import {
   AliasTakenError,
   MailboxDestroyedError,
   MailboxNotFoundError,
   MailboxOwnedElsewhereError,
+  RecipientOutsideScopeError,
   SenderNotAllowedError,
 } from '../organization-mailboxes/marker.js';
 
@@ -40,12 +41,12 @@ const config: CustomerDomainsConfig = {
 let server: Server | undefined;
 afterEach(() => new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve())));
 
-async function start() {
+async function start(routeConfig: CustomerDomainsConfig = config) {
   const provider = new FakeSendingProvider();
   const resolver = new FakeResolver();
   const store = new MemoryDomainUseStore();
   const customerDomains = createCustomerDomains({
-    config,
+    config: routeConfig,
     mailHost: 'mx.agents.visca.ai',
     store,
     provider,
@@ -83,12 +84,14 @@ async function start() {
       },
       sendOrganizationMailbox: async (input, options) => {
         if (input.mailboxId === 'limited') {
-          await options?.beforeSubmit?.({ product: 'town', state: 'active', sendsPerHour: 1, displayName: 'x' });
+          await options?.beforeSubmit?.({ product: 'town', state: 'active', sendsPerHour: 1, displayName: 'x' }, 1);
           return { accountId: 'a', emailId: 'e', submissionId: 's', messageId: input.messageId ?? '<m@x>', externalRecipientCount: 0 };
         }
         const errors: Record<string, Error> = {
           missing: new MailboxNotFoundError(),
           sender: new SenderNotAllowedError(),
+          outside: new ExternalMailDisabledError(),
+          other: new RecipientOutsideScopeError(),
         };
         throw errors[input.mailboxId] ?? new Error('not used');
       },
@@ -378,5 +381,44 @@ describe('organization mailbox message and limit routes', () => {
     expect(tooMany.status).toBe(400);
     const limit = await call('/v1/organization-mailboxes/send-limit', { token: townToken, body: { ...owner, mailbox_id: 'm1', sends_per_hour: 10 } });
     expect([limit.status, ((await limit.json()) as { error: string }).error]).toEqual([404, 'mailbox_not_found']);
+  });
+});
+
+describe('organization mailbox route refusals', () => {
+  const owner = { tenant_id: 'default', organization_id: 'orgacme' };
+  const send = (call: Awaited<ReturnType<typeof start>>['call'], mailbox_id: string) => call('/v1/organization-mailboxes/send', {
+    token: townToken,
+    body: { ...owner, mailbox_id, to: 'someone@example.com', subject: 's', text: 't' },
+  });
+
+  it('refuses an outside recipient and a recipient outside the organization', async () => {
+    const { call } = await start();
+    const outside = await send(call, 'outside');
+    expect(outside.status).toBe(403);
+    expect(await outside.json()).toMatchObject({ error: 'external_delivery_disabled' });
+    const other = await send(call, 'other');
+    expect(other.status).toBe(403);
+    expect(await other.json()).toMatchObject({ error: 'recipient_outside_organization' });
+  });
+
+  it('refuses a send limit above the ceiling', async () => {
+    const { call } = await start();
+    for (const [route, body] of [
+      ['send-limit', { mailbox_id: 'm1', sends_per_hour: 101 }],
+      ['ensure', { mailbox_id: 'm1', display_name: 'x', aliases: [], sends_per_hour: 101 }],
+    ] as const) {
+      const response = await call(`/v1/organization-mailboxes/${route}`, { token: townToken, body: { ...owner, ...body } });
+      expect([route, response.status]).toEqual([route, 422]);
+      expect(await response.json()).toMatchObject({ error: 'send_limit_too_high' });
+    }
+  });
+
+  it('answers 503 on every product route without product tokens', async () => {
+    const { call } = await start({ ...config, productServiceTokens: new Map() });
+    for (const route of ['ensure', 'retire', 'destroy', 'send', 'send-limit', 'messages/list', 'messages/get']) {
+      const response = await call(`/v1/organization-mailboxes/${route}`, { token: townToken, body: { ...owner, mailbox_id: 'm1' } });
+      expect([route, response.status]).toEqual([route, 503]);
+      expect(await response.json()).toMatchObject({ error: 'service_not_configured' });
+    }
   });
 });

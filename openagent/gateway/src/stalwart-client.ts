@@ -1,4 +1,4 @@
-import type { GatewayConfig } from './config.js';
+import type { GatewayConfig, RecipientScope } from './config.js';
 import type { Owner } from './customer-domains/hostnames.js';
 import { organizationTenantName } from './customer-domains/store.js';
 import type { Product } from './customer-domains/templates.js';
@@ -9,6 +9,8 @@ import {
   MailboxDestroyedError,
   MailboxNotFoundError,
   MailboxOwnedElsewhereError,
+  RecipientLimitError,
+  RecipientOutsideScopeError,
   SenderNotAllowedError,
   type MailboxMarker,
 } from './organization-mailboxes/marker.js';
@@ -182,6 +184,15 @@ export type OrganizationMailboxEnsureInput = {
 };
 
 export class InvalidMailboxOwnerError extends Error {}
+
+/** How an organization mailbox send is limited; see `sendOrganizationMailbox`. */
+export type OrganizationSendOptions = {
+  /** Whose mailboxes it may mail on this server; `organization` when absent. */
+  recipientScope?: RecipientScope;
+  maxRecipients?: number;
+  /** Runs after every sender and recipient check, before anything is uploaded or queued. */
+  beforeSubmit?: (marker: MailboxMarker, recipientCount: number) => Promise<void>;
+};
 
 /** One organization mailbox as a product names it. */
 export type OrganizationMailboxRef = { owner: Owner; mailboxId: string; product: Product };
@@ -843,8 +854,8 @@ export class StalwartClient {
    * Deletes the account and all its mail, then leaves a tombstone: an empty
    * account at the same permanent address, with no aliases and zero quotas,
    * so the address is never given to another mailbox and refuses mail.
-   * Aliases are freed. Repeating it, or destroying a mailbox that never
-   * existed in a provisioned organization, succeeds.
+   * Aliases are freed. Repeating it succeeds; a mailbox that never existed
+   * answers `destroyed: false` and leaves nothing behind.
    */
   async destroyOrganizationMailbox(input: OrganizationMailboxRef): Promise<DestroyedOrganizationMailbox> {
     const session = await this.#session();
@@ -853,10 +864,11 @@ export class StalwartClient {
     if (!tenantId || !domainId) return { address, destroyed: false };
     const [localPart] = splitAddress(address);
     if (found?.marker.state === 'destroyed') return { address, destroyed: true };
-    if (found) {
-      const response = await this.#call(session.apiUrl, admin, 'x:Account/set', { destroy: [found.accountId] });
-      assertNoSetFailures(response, 'Organization mailbox removal');
-    }
+    // A mailbox that never existed leaves nothing behind: a placeholder would
+    // hold the id for this product only and refuse it to every other one.
+    if (!found) return { address, destroyed: false };
+    const removed = await this.#call(session.apiUrl, admin, 'x:Account/set', { destroy: [found.accountId] });
+    assertNoSetFailures(removed, 'Organization mailbox removal');
     const tombstone = await this.#call(session.apiUrl, admin, 'x:Account/set', {
       create: {
         tombstone: {
@@ -874,7 +886,7 @@ export class StalwartClient {
           description: encodeMailboxMarker({
             product: input.product,
             state: 'destroyed',
-            displayName: found?.marker.displayName ?? '',
+            displayName: found.marker.displayName,
           }),
         },
       },
@@ -894,13 +906,12 @@ export class StalwartClient {
    */
   async sendOrganizationMailbox(
     input: OrganizationMailboxSendContent & OrganizationMailboxRef,
-    options: { beforeSubmit?: (marker: MailboxMarker) => Promise<void> } = {},
+    options: OrganizationSendOptions = {},
   ): Promise<SentCastMailboxMessage> {
     const { owner, mailboxId, product, from, messageId, ...content } = input;
     const session = await this.#session();
     const found = await this.#organizationMailbox(session.apiUrl, primaryAccountId(session), { owner, mailboxId, product });
     if (!found || found.marker.state !== 'active') throw new MailboxNotFoundError();
-    await options.beforeSubmit?.(found.marker);
     const sender = from ?? {
       address: defaultSenderAddress(found),
       ...(found.marker.displayName ? { name: found.marker.displayName } : {}),
@@ -914,6 +925,10 @@ export class StalwartClient {
       ...content,
       from: sender,
       messageId: messageId ?? `<${randomUUID()}@${splitAddress(sender.address)[1]}>`,
+    }, {
+      localRecipientsInTenant: (options.recipientScope ?? 'organization') === 'organization',
+      ...(options.maxRecipients === undefined ? {} : { maxRecipients: options.maxRecipients }),
+      ...(options.beforeSubmit ? { beforeSubmit: (count: number) => options.beforeSubmit!(found.marker, count) } : {}),
     });
   }
 
@@ -1100,6 +1115,13 @@ export class StalwartClient {
   async #sendFromMailbox(
     scope: { tenantName: string; canonicalAddress: string; owner: string; mailbox: string },
     input: MailboxSendContent,
+    checks: {
+      /** Local recipients must be addresses of the sender's own tenant (organization). */
+      localRecipientsInTenant?: boolean;
+      maxRecipients?: number;
+      /** Runs after every sender and recipient check, before anything is uploaded or queued. */
+      beforeSubmit?: (recipientCount: number) => Promise<void>;
+    } = {},
   ): Promise<SentCastMailboxMessage> {
     const { canonicalAddress } = scope;
     const from = input.from.address.toLowerCase();
@@ -1149,13 +1171,21 @@ export class StalwartClient {
     const recipients = [
       ...new Set([...input.to, ...input.cc, ...input.bcc].map((email) => email.toLowerCase())),
     ];
+    if (checks.maxRecipients !== undefined && recipients.length > checks.maxRecipients) {
+      throw new RecipientLimitError(checks.maxRecipients);
+    }
     const localDomains = new Map<string, boolean>();
     const externalRecipients: string[] = [];
     for (const recipient of recipients) {
       const recipientDomain = splitAddress(recipient)[1];
       let local = localDomains.get(recipientDomain);
       if (local === undefined) {
-        local = Boolean(await this.#findDomain(session.apiUrl, adminAccountId, recipientDomain));
+        const recipientDomainId = await this.#findDomain(session.apiUrl, adminAccountId, recipientDomain);
+        local = Boolean(recipientDomainId);
+        if (recipientDomainId && checks.localRecipientsInTenant) {
+          const owned = await this.#registryObject(session.apiUrl, adminAccountId, 'Domain', recipientDomainId);
+          if (optionalId(owned.memberTenantId) !== tenantId) throw new RecipientOutsideScopeError();
+        }
         localDomains.set(recipientDomain, local);
       }
       if (local) continue;
@@ -1213,6 +1243,7 @@ export class StalwartClient {
       .find((entry) => typeof entry.email === 'string' && entry.email.toLowerCase() === from);
     if (!identity) throw new Error(`Stalwart has no enabled sending identity for ${from}`);
     const identityId = requiredId(identity.id, 'sending identity id');
+    await checks.beforeSubmit?.(recipients.length);
 
     const draftsMailboxId = await this.#draftsMailboxId(session.apiUrl, adminAccountId, accountId);
     const rawMessage = buildRfc5322Message(input, domain);

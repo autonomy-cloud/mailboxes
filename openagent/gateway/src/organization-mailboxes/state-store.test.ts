@@ -47,14 +47,31 @@ describe.each(stores)('%s mailbox state store', (_name, make) => {
     expect((await state.claim('k', 'f1')).kind).toBe('claimed');
   });
 
-  it('counts sends per hour and refuses past the limit', async () => {
+  it('counts weights per hour and refuses past the limit', async () => {
     const state = store();
-    expect(await state.takeHourly('mbx', 2)).toEqual({ ok: true });
-    expect(await state.takeHourly('mbx', 2)).toEqual({ ok: true });
-    const refused = await state.takeHourly('mbx', 2);
-    expect(refused.ok).toBe(false);
+    const one = (key: string, limit: number, weight = 1) => state.takeHourly([{ key, limit, weight }]);
+    expect(await one('mbx', 2)).toEqual({ ok: true });
+    expect(await one('mbx', 2)).toEqual({ ok: true });
+    const refused = await one('mbx', 2);
+    expect(refused).toMatchObject({ ok: false, key: 'mbx' });
     expect((refused as { retryAfterSeconds: number }).retryAfterSeconds).toBeGreaterThan(0);
-    expect(await state.takeHourly('other', 2)).toEqual({ ok: true });
+    expect(await one('other', 2)).toEqual({ ok: true });
+    expect(await one('heavy', 5, 4)).toEqual({ ok: true });
+    expect((await one('heavy', 5, 2)).ok).toBe(false);
+  });
+
+  it('takes every bucket or none', async () => {
+    const state = store();
+    const both = (weight: number) => state.takeHourly([
+      { key: 'messages', limit: 10, weight: 1 },
+      { key: 'recipients', limit: 5, weight },
+    ]);
+    expect(await both(4)).toEqual({ ok: true });
+    expect(await both(2)).toMatchObject({ ok: false, key: 'recipients' });
+    // The refused attempt counted nothing in either bucket.
+    expect(await state.takeHourly([{ key: 'messages', limit: 2, weight: 1 }])).toEqual({ ok: true });
+    expect(await state.takeHourly([{ key: 'messages', limit: 2, weight: 1 }])).toMatchObject({ ok: false });
+    expect(await both(1)).toEqual({ ok: true });
   });
 });
 
@@ -64,8 +81,8 @@ it('shares counts between two gateway replicas on one Valkey', async () => {
   const left = RedisMailboxStateStore.fromUrl(redisUrl, prefix);
   const right = RedisMailboxStateStore.fromUrl(redisUrl, prefix);
   opened.push(left, right);
-  expect(await left.takeHourly('mbx', 1)).toEqual({ ok: true });
-  expect((await right.takeHourly('mbx', 1)).ok).toBe(false);
+  expect(await left.takeHourly([{ key: 'mbx', limit: 1, weight: 1 }])).toEqual({ ok: true });
+  expect((await right.takeHourly([{ key: 'mbx', limit: 1, weight: 1 }])).ok).toBe(false);
   const claim = await left.claim('k', 'f');
   expect(await right.claim('k', 'f')).toEqual({ kind: 'in_flight' });
   await left.complete('k', (claim as { claim: string }).claim, { ok: 1 });
