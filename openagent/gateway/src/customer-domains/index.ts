@@ -57,6 +57,7 @@ export function createCustomerDomains(input: {
     mailFromLabel: config.mailFromLabel,
     selectorPrefix: config.dkimSelectorPrefix,
     platformSuffixes: config.platformDomains,
+    receiveOnlyWithoutProvider: config.agentDomainsReceiveOnly === true,
     ...(config.dmarcReportAddress ? { dmarcReportAddress: config.dmarcReportAddress } : {}),
   });
   const systemMail = new SystemMailService({

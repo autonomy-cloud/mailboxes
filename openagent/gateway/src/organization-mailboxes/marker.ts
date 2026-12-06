@@ -121,3 +121,10 @@ export class SendLimitTooHighError extends Error {
     super(`A mailbox's hourly send limit can be at most ${limit}`);
   }
 }
+
+/** The permanent address is not an alias; it is never removed. */
+export class PermanentAddressError extends Error {
+  constructor() {
+    super('The permanent address is not an alias and cannot be removed');
+  }
+}

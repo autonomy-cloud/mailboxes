@@ -100,6 +100,26 @@ and a failed check refuses the send.
 | MX 10 | `bounce.H` | `feedback-smtp.<region>.amazonses.com` | both; custom MAIL FROM |
 | TXT | `bounce.H` | `v=spf1 include:amazonses.com -all` | both |
 
+**Receive-only agent mail** (`MAIL_AGENT_DOMAINS_RECEIVE_ONLY=true`, default
+`false`). While `SYSTEM_MAIL_PROVIDER=disabled` (no sending provider), an
+`agent_mail` use then returns only what receiving needs, and forbids sending as
+the host. Records are computed when read, so turning the switch on changes
+every existing agent mail domain's records on its next read (the domain
+service must offer customers the change); leave it off where domains were
+already published with the full set:
+
+| Type | Name | Value |
+|---|---|---|
+| MX 10 | `H` | `STALWART_MAIL_HOST` |
+| TXT | `H` | `v=spf1 -all` |
+| TXT | `_dmarc.H` | `v=DMARC1; p=reject` (`; rua=…` when set) |
+
+The DKIM key is still generated and kept, but not published; there is no
+provider SPF include and no `bounce.H` rows. Once a sending provider is
+configured, the same use returns the full set above (provision again or read
+`GET /internal/domain-uses/{use_id}`), and the domain service should offer the
+customer the changed records. `system_mail` uses always return the full set.
+
 Domain Connect: the domain service's one-click templates match this TXT/MX set.
 Delegating DKIM by CNAME into a mail-owned zone (rotation without customer DNS
 changes) remains an open decision; it needs mail to write that zone.
@@ -121,7 +141,9 @@ The mail server's registry is the system of record; the gateway holds no state.
   lost it (a failure between the two steps), the next call rotates to the next
   selector instead.
 - A hostname belongs to one organization forever: `DELETE` removes the SES
-  identity and keys and leaves a disabled tombstone in that tenant. Another
+  identity and keys, takes every alias on the hostname off the
+  organization's mailboxes (`agent_mail`), and leaves a disabled tombstone in
+  that tenant. Another
   organization, a Cast workspace domain or any unmarked domain is never adopted
   (`409 hostname_owned_elsewhere`). A use id is bound to one
   (organization, hostname, purpose) (`409 use_conflict`). Hostnames must be the
@@ -162,6 +184,9 @@ POST /v1/organization-mailboxes/send    {tenant_id, organization_id, mailbox_id,
 
 Organization mailboxes are bound to the product that created them; the full
 contract, errors and destroy semantics are in `ORGANIZATION-MAILBOXES.md`.
+Outside mail from organization mailboxes (approval, caps, kill switches,
+bounce and complaint pauses, unscreened inbound) and the checklist of records
+the platform agents domain needs for it are there too.
 
 Templates and their variables (`templates.ts`; all URL variables https):
 

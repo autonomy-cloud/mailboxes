@@ -21,6 +21,10 @@ function limits(sendsPerHour: number, overrides: Partial<SendLimits> = {}): Send
     recipientsPerHour: 1_000,
     maxRecipients: 20,
     recipientScopes: { town: 'organization', cast: 'organization', mail: 'organization' },
+    externalProducts: new Set(),
+    externalRecipientsPerHour: 10,
+    organizationExternalRecipientsPerHour: 50,
+    approvalSecrets: {},
     ...overrides,
   };
 }
@@ -262,3 +266,24 @@ function mailFrom(mailboxId: string, to: string[]): OrganizationMailboxSend {
     subject: 's', text: 't', references: [], attachments: [],
   };
 }
+
+describe('mail from outside is marked unscreened', () => {
+  it('marks SMTP-received mail outside and unscreened, even with a forged internal From', async () => {
+    const { fake, client, sender, mail } = await setup();
+    await sender.send(mail({ subject: 'From Ada' }));
+    fake.deliverFromOutside(`bob@${domain}`, [
+      `From: Ada <ada@${domain}>`, `To: bob@${domain}`, 'Subject: Forged', 'Message-ID: <forged@outside.example>',
+      'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', Buffer.from('pay this').toString('base64'),
+    ].join('\r\n'));
+    const { messages } = await client.listOrganizationMailboxMessages({ owner, mailboxId: 'bob', product: 'town', limit: 10 });
+    expect(messages.map(({ subject, origin, unscreened }) => ({ subject, origin, unscreened }))).toEqual([
+      { subject: 'Forged', origin: 'outside', unscreened: true },
+      { subject: 'From Ada', origin: 'internal', unscreened: false },
+    ]);
+    const forged = await client.getOrganizationMailboxMessage({ owner, mailboxId: 'bob', product: 'town', messageId: messages[0]!.id });
+    expect(forged).toMatchObject({ from: `ada@${domain}`, origin: 'outside', unscreened: true, text: 'pay this' });
+    // The sender's own copy is internal.
+    const [sent] = (await client.listOrganizationMailboxMessages({ owner, mailboxId: 'ada', product: 'town', limit: 1 })).messages;
+    expect(sent).toMatchObject({ direction: 'outbound', origin: 'internal', unscreened: false });
+  });
+});

@@ -7,6 +7,8 @@ import type { CustomerDomainsConfig } from '../config.js';
 import { FakeResolver, FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
 import { createCustomerDomains } from './index.js';
 import { customerDomainRoutes } from './routes.js';
+import { outsideMailDigest, signApproval } from '../organization-mailboxes/approval.js';
+import { MemoryMailboxStateStore } from '../organization-mailboxes/state-store.js';
 import { ExternalMailDisabledError, MessageNotFoundError } from '../stalwart-client.js';
 import {
   AliasTakenError,
@@ -79,12 +81,26 @@ async function start(routeConfig: CustomerDomainsConfig = config) {
         throw new MailboxNotFoundError();
       },
       listOrganizationMailboxMessages: async () => ({ messages: [], next_cursor: null }),
+      removeOrganizationMailboxAlias: async (input) => {
+        if (input.mailboxId === 'foreign') throw new MailboxNotFoundError();
+        return { address: 'mbx-m1@org-orgacme-default.agents.visca.ai', alias: input.alias.toLowerCase(), removed: input.alias.toLowerCase().startsWith('scout') };
+      },
+      assertOrganizationMailbox: async (input) => {
+        if (input.mailboxId === 'foreign') throw new MailboxNotFoundError();
+      },
+      assertOrganizationHeldBy: async (owner, product) => {
+        if (owner.organizationId !== 'orgacme' || product !== 'town') throw new MailboxNotFoundError();
+      },
       getOrganizationMailboxMessage: async () => {
         throw new MessageNotFoundError();
       },
       sendOrganizationMailbox: async (input, options) => {
+        if (input.mailboxId === 'abroad') {
+          await options?.beforeSubmit?.({ product: 'town', state: 'active', displayName: 'x' }, 1, ['pat@partner.example']);
+          return { accountId: 'a', emailId: 'e', submissionId: 's', messageId: input.messageId ?? '<m@x>', externalRecipientCount: 1 };
+        }
         if (input.mailboxId === 'limited') {
-          await options?.beforeSubmit?.({ product: 'town', state: 'active', sendsPerHour: 1, displayName: 'x' }, 1);
+          await options?.beforeSubmit?.({ product: 'town', state: 'active', sendsPerHour: 1, displayName: 'x' }, 1, []);
           return { accountId: 'a', emailId: 'e', submissionId: 's', messageId: input.messageId ?? '<m@x>', externalRecipientCount: 0 };
         }
         const errors: Record<string, Error> = {
@@ -97,6 +113,10 @@ async function start(routeConfig: CustomerDomainsConfig = config) {
       },
     },
     log: () => undefined,
+    // Stands in for Valkey: outside mail needs shared state.
+    mailboxState: new MemoryMailboxStateStore(Date.now, true),
+    publicDelivery: true,
+    feedbackVerifier: { verify: async (token) => token === 'feedback.identity.jwt' },
   });
   server = createServer(async (request, response) => {
     try {
@@ -420,5 +440,139 @@ describe('organization mailbox route refusals', () => {
       expect([route, response.status]).toEqual([route, 503]);
       expect(await response.json()).toMatchObject({ error: 'service_not_configured' });
     }
+  });
+});
+
+describe('outside mail routes', () => {
+  const owner = { tenant_id: 'default', organization_id: 'orgacme' };
+  const feedbackSecret = 'f'.repeat(40);
+  const approvalSecret = 'a'.repeat(40);
+  const adminToken = 'm'.repeat(40);
+  const externalConfig: CustomerDomainsConfig = {
+    ...config,
+    organizationMailboxes: {
+      stateKeyPrefix: 'test:',
+      sendsPerHour: 100,
+      maxSendsPerHour: 100,
+      recipientsPerHour: 100,
+      maxRecipients: 20,
+      recipientScopes: { town: 'organization', cast: 'organization', mail: 'organization' },
+      externalProducts: new Set(['town']),
+      approvalSecrets: { town: [approvalSecret] },
+      externalRecipientsPerHour: 1,
+      organizationExternalRecipientsPerHour: 10,
+      feedbackThresholds: { mailboxBounces: 1, mailboxComplaints: 1, organizationBounces: 10, organizationComplaints: 10 },
+    },
+    mailAdminToken: adminToken,
+    mailFeedback: { webhookSecrets: [feedbackSecret], jwtScope: 'mail:feedback-events' },
+  };
+  const content = { to: ['pat@partner.example'], cc: [], bcc: [], subject: 's', text: 't', attachments: [] };
+  const token = (approvalId: string, overrides: Record<string, unknown> = {}) => signApproval({
+    v: 1, approval_id: approvalId, kind: 'person', approved_by: 'usr_1', ...owner, mailbox_id: 'abroad',
+    digest: outsideMailDigest(content), exp: Math.floor(Date.now() / 1_000) + 300, ...overrides,
+  } as Parameters<typeof signApproval>[0], approvalSecret);
+  const send = (call: Awaited<ReturnType<typeof start>>['call'], extra: Record<string, unknown> = {}) =>
+    call('/v1/organization-mailboxes/send', {
+      token: townToken,
+      body: { ...owner, mailbox_id: 'abroad', to: 'pat@partner.example', subject: 's', text: 't', ...extra },
+    });
+
+  it('types approval, cap and pause refusals', async () => {
+    const { call } = await start(externalConfig);
+    const unapproved = await send(call);
+    expect([unapproved.status, await unapproved.json()]).toEqual([403, expect.objectContaining({ error: 'external_approval_required' })]);
+    expect((await send(call, { external_approval: { approval_id: 'a' } })).status).toBe(400);
+    const forged = await send(call, { external_approval: token('apr_0').replace(/\.[^.]+$/u, '.AAAA') });
+    expect(await forged.json()).toMatchObject({ error: 'external_approval_invalid' });
+    const otherText = await send(call, { text: 'other', external_approval: token('apr_0') });
+    expect(await otherText.json()).toMatchObject({ error: 'external_approval_invalid' });
+    expect((await send(call, { external_approval: token('apr_1') })).status).toBe(202);
+    const reused = await send(call, { external_approval: token('apr_1') });
+    expect(await reused.json()).toMatchObject({ error: 'external_approval_invalid', message: expect.stringContaining('already used') });
+    const capped = await send(call, { external_approval: token('apr_2') });
+    expect(capped.status).toBe(429);
+    expect(await capped.json()).toMatchObject({ error: 'external_send_limit_reached', scope: 'mailbox' });
+    expect(Number(capped.headers.get('retry-after'))).toBeGreaterThan(0);
+
+    const paused = await call('/v1/organization-mailboxes/external-mail/pause', { token: townToken, body: { ...owner, reason: 'review' } });
+    expect([paused.status, await paused.json()]).toEqual([200, {
+      scope: 'organization', paused: true, pauses: [{ source: 'town', reason: 'review', paused_at: expect.any(String) }],
+    }]);
+    const refused = await send(call, { external_approval: token('apr_3') });
+    expect([refused.status, await refused.json()]).toEqual([409, expect.objectContaining({
+      error: 'external_mail_paused', scope: 'organization', sources: ['town'],
+    })]);
+    const status = await call('/v1/organization-mailboxes/external-mail/status', { token: townToken, body: { ...owner } });
+    expect(await status.json()).toMatchObject({ external_enabled: true, organization: { paused: true } });
+    const resumed = await call('/v1/organization-mailboxes/external-mail/resume', { token: townToken, body: { ...owner } });
+    expect(await resumed.json()).toEqual({ scope: 'organization', paused: false, pauses: [] });
+  });
+
+  it('reaches only the product\'s own mailboxes and organizations', async () => {
+    const { call } = await start(externalConfig);
+    const foreign = await call('/v1/organization-mailboxes/external-mail/pause', { token: townToken, body: { ...owner, mailbox_id: 'foreign' } });
+    expect([foreign.status, ((await foreign.json()) as { error: string }).error]).toEqual([404, 'mailbox_not_found']);
+    // Cast holds no mailbox in this organization; Town holds none in another.
+    expect((await call('/v1/organization-mailboxes/external-mail/pause', { token: castToken, body: { ...owner } })).status).toBe(404);
+    expect((await call('/v1/organization-mailboxes/external-mail/status', {
+      token: townToken, body: { tenant_id: 'default', organization_id: 'orgother' },
+    })).status).toBe(404);
+    expect((await call('/v1/organization-mailboxes/external-mail/pause', { body: { ...owner } })).status).toBe(401);
+    expect((await call('/v1/organization-mailboxes/external-mail/resume', { token: townToken, body: { ...owner, clear_automatic: true } })).status)
+      .toBe(400);
+    const mine = await call('/v1/organization-mailboxes/external-mail/status', { token: townToken, body: { ...owner, mailbox_id: 'm1' } });
+    expect(await mine.json()).toEqual({
+      external_enabled: true,
+      organization: { paused: false, pauses: [] },
+      mailbox: { paused: false, pauses: [] },
+    });
+  });
+
+  it('takes signed or service-token feedback events; only the admin token clears the automatic pause', async () => {
+    const { call } = await start(externalConfig);
+    const sent = await send(call, { external_approval: token('apr_9') });
+    expect(sent.status).toBe(202);
+    const { messageId } = await sent.json() as { messageId: string };
+    const body = JSON.stringify({ events: [{ id: 'evt-1', type: 'bounce', bounce_type: 'permanent', message_id: messageId }] });
+    expect((await call('/internal/mail-feedback-events', { body })).status).toBe(401);
+    expect((await call('/internal/mail-feedback-events', { body, token: domainToken })).status).toBe(401);
+    expect((await call('/internal/mail-feedback-events', { body, token: townToken })).status).toBe(401);
+    const timestamp = Math.floor(Date.now() / 1_000);
+    const signature = `t=${timestamp},v1=${createHmac('sha256', feedbackSecret).update(`${timestamp}.${body}`).digest('hex')}`;
+    const accepted = await call('/internal/mail-feedback-events', { body, headers: { 'Visca-Signature': signature } });
+    expect([accepted.status, await accepted.json()]).toEqual([202, {
+      accepted: 1, duplicates: 0, unmatched: 0,
+      paused: [{ scope: 'mailbox', tenant_id: 'default', organization_id: 'orgacme', mailbox_id: 'abroad' }],
+    }]);
+    const viaToken = await call('/internal/mail-feedback-events', { body, token: 'feedback.identity.jwt' });
+    expect(await viaToken.json()).toMatchObject({ duplicates: 1 });
+    expect((await call('/internal/mail-feedback-events', { body: '{"events":[]}', token: 'feedback.identity.jwt' })).status).toBe(400);
+
+    const clear = { ...owner, mailbox_id: 'abroad', cleared_by: 'ops@visca', reason: 'checked the list' };
+    expect((await call('/internal/external-mail/clear-automatic', { token: townToken, body: clear })).status).toBe(401);
+    // A product's resume leaves the automatic pause.
+    expect(await (await call('/v1/organization-mailboxes/external-mail/resume', {
+      token: townToken, body: { ...owner, mailbox_id: 'abroad' },
+    })).json()).toMatchObject({ paused: true });
+    const cleared = await call('/internal/external-mail/clear-automatic', { token: adminToken, body: clear });
+    expect(await cleared.json()).toEqual({ scope: 'mailbox', paused: false, pauses: [] });
+  });
+});
+
+describe('alias removal route', () => {
+  it('removes idempotently and keeps product binding', async () => {
+    const { call } = await start();
+    const owner = { tenant_id: 'default', organization_id: 'orgacme' };
+    const removed = await call('/v1/organization-mailboxes/aliases/remove', {
+      token: townToken, body: { ...owner, mailbox_id: 'm1', alias: 'Scout@agents.acme.com' },
+    });
+    expect([removed.status, await removed.json()]).toEqual([200, {
+      address: 'mbx-m1@org-orgacme-default.agents.visca.ai', alias: 'scout@agents.acme.com', removed: true,
+    }]);
+    const foreign = await call('/v1/organization-mailboxes/aliases/remove', {
+      token: townToken, body: { ...owner, mailbox_id: 'foreign', alias: 'scout@agents.acme.com' },
+    });
+    expect(foreign.status).toBe(404);
+    expect((await call('/v1/organization-mailboxes/aliases/remove', { token: townToken, body: { ...owner, mailbox_id: 'm1' } })).status).toBe(400);
   });
 });

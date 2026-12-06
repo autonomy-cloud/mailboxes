@@ -38,7 +38,12 @@ if (!mailboxState.shared && config.customerDomains.productServiceTokens.size > 0
     message: 'MAILBOX_STATE_REDIS_URL is unset: send idempotency and hourly limits are per replica',
   }));
 }
-const customerRoutes = customerDomainRoutes({ customerDomains, mailboxes: stalwart, mailboxState });
+const customerRoutes = customerDomainRoutes({
+  customerDomains,
+  mailboxes: stalwart,
+  mailboxState,
+  publicDelivery: config.mailPublicDeliveryConfigured,
+});
 
 const server = createServer(async (request, response) => {
   try {

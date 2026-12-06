@@ -56,6 +56,12 @@ export interface DomainUseStore {
     privateKeyPkcs1Pem: string;
   }): Promise<StoredSignature>;
   deleteSignature(id: string): Promise<void>;
+  /**
+   * Takes every alias on `domainId` off every account of the tenant (a
+   * removed agent domain). Returns how many accounts changed; repeating it
+   * changes nothing.
+   */
+  removeAliasesOnDomain(domainId: string, tenantId: string): Promise<number>;
 }
 
 const TENANT_NAME_PREFIX = 'visca-org:';
@@ -283,6 +289,33 @@ export class StalwartDomainUseStore implements DomainUseStore {
     const created = (await this.listSignatures(input.domainId)).find((signature) => signature.id === id);
     if (!created) throw new Error('Imported DKIM key is not active');
     return created;
+  }
+
+  async removeAliasesOnDomain(domainId: string, tenantId: string): Promise<number> {
+    const ids: string[] = [];
+    for (let position = 0; position < MAX_SCAN; position += PAGE) {
+      const response = await this.#call('x:Account/query', { filter: { memberTenantId: tenantId }, position, limit: PAGE });
+      const page = stringIds(response.ids);
+      ids.push(...page);
+      if (page.length < PAGE) break;
+    }
+    let changed = 0;
+    for (let start = 0; start < ids.length; start += PAGE) {
+      const response = await this.#call('x:Account/get', { ids: ids.slice(start, start + PAGE) });
+      for (const account of (Array.isArray(response.list) ? response.list : []).map(asRecord)) {
+        // Only this tenant's accounts, whatever the query matched.
+        if (account.memberTenantId !== tenantId || typeof account.id !== 'string') continue;
+        const aliases = Object.values(asRecord(account.aliases)).map(asRecord);
+        const keep = aliases.filter((alias) => alias.domainId !== domainId);
+        if (keep.length === aliases.length) continue;
+        const update = await this.#call('x:Account/set', {
+          update: { [account.id]: { aliases: Object.fromEntries(keep.map((alias, index) => [String(index), alias])) } },
+        });
+        assertNoFailures(update, 'Alias removal');
+        changed += 1;
+      }
+    }
+    return changed;
   }
 
   async deleteSignature(id: string): Promise<void> {
