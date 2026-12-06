@@ -295,3 +295,17 @@ describe('receive-only agent mail (no sending provider)', () => {
     expect(system.records.some((record) => record.name.endsWith('._domainkey.send.acme.com'))).toBe(true);
   });
 });
+
+describe('removing an agent mail use strips its aliases', () => {
+  it('takes the domain off every account of the organization, and only that domain', async () => {
+    const { store, service } = setup();
+    await service.provision(acmeAgents);
+    const domain = await store.findDomainByUseId('use_2');
+    const tenantId = await store.findOrganizationTenant(acme);
+    store.accountAliases.set('a1', { tenantId: tenantId!, aliases: [{ domainId: domain!.id, name: 'scout' }, { domainId: 'platform', name: 'scout' }] });
+    store.accountAliases.set('other', { tenantId: 'elsewhere', aliases: [{ domainId: domain!.id, name: 'eve' }] });
+    expect(await service.remove('use_2')).toEqual({ removed: true });
+    expect(store.accountAliases.get('a1')?.aliases).toEqual([{ domainId: 'platform', name: 'scout' }]);
+    expect(store.accountAliases.get('other')?.aliases).toHaveLength(1);
+  });
+});

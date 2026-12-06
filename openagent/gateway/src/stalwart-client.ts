@@ -9,6 +9,7 @@ import {
   MailboxDestroyedError,
   MailboxNotFoundError,
   MailboxOwnedElsewhereError,
+  PermanentAddressError,
   RecipientLimitError,
   RecipientOutsideScopeError,
   SenderNotAllowedError,
@@ -1005,6 +1006,47 @@ export class StalwartClient {
       if (marker?.product === product && marker.state !== 'destroyed') return;
     }
     throw new MailboxNotFoundError();
+  }
+
+  /**
+   * Takes one alias off the caller's mailbox (any state but destroyed). It
+   * works whatever the alias domain's state: a removed agent domain stays as
+   * a disabled tombstone of the organization and is still found by name. An
+   * alias whose domain object is gone altogether is matched by its local
+   * part among this account's aliases on domains that no longer exist.
+   * `removed: false` when the mailbox does not hold the alias. The permanent
+   * address is not an alias and is never removed (`PermanentAddressError`).
+   */
+  async removeOrganizationMailboxAlias(input: OrganizationMailboxRef & { alias: string }): Promise<{ address: string; alias: string; removed: boolean }> {
+    const alias = input.alias.trim().toLowerCase();
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#readableOrganizationMailbox(session.apiUrl, admin, input);
+    if (alias === found.address) throw new PermanentAddressError();
+    const [name, domain] = splitAddress(alias);
+    const domainId = await this.#findDomain(session.apiUrl, admin, domain);
+    const entries = Object.values(asRecord(found.account.aliases)).map(asRecord);
+    const keep: Record<string, unknown>[] = [];
+    let removed = false;
+    for (const entry of entries) {
+      const entryName = typeof entry.name === 'string' ? entry.name.toLowerCase() : undefined;
+      const entryDomainId = optionalId(entry.domainId);
+      let matches = false;
+      if (entryName === name && entryDomainId) {
+        matches = domainId
+          ? entryDomainId === domainId
+          : !(await this.#optionalRegistryObject(session.apiUrl, admin, 'Domain', entryDomainId));
+      }
+      if (matches) removed = true;
+      else keep.push(entry);
+    }
+    if (!removed) return { address: found.address, alias, removed: false };
+    const response = await this.#call(session.apiUrl, admin, 'x:Account/set', {
+      update: { [found.accountId]: { aliases: Object.fromEntries(keep.map((entry, index) => [String(index), entry])) } },
+    });
+    assertNoSetFailures(response, 'Organization mailbox alias removal');
+    await this.#invalidateCaches(session.apiUrl, admin);
+    return { address: found.address, alias, removed: true };
   }
 
   /** Sets the mailbox's own hourly send cap, kept on its marker. */

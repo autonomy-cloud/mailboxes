@@ -36,6 +36,7 @@ All `POST`, JSON bodies, every body carries `tenant_id`, `organization_id` and `
 | Route | Body (besides the owner) | Answer |
 |---|---|---|
 | `ensure` | `display_name`, `aliases[]`, `sends_per_hour?` | `201` created / `200` existing `{accountId, address, aliases, created, tenantId, sendsPerHour?}` |
+| `aliases/remove` | `alias` | `200 {address, alias, removed}`: takes one alias off (below) |
 | `retire` | | `200 {address, retired}`: keeps the mail (still readable), turns aliases off, refuses new mail. `ensure` brings it back. |
 | `destroy` | | `200 {address, destroyed}` (below) |
 | `send-limit` | `sends_per_hour` (1–10000) | `200 {address, sendsPerHour}` |
@@ -69,6 +70,29 @@ second: messages of the same second may come in either order.
 The cursor names the last message of the page, so mail arriving between pages
 does not shift them; a cursor whose message is gone is `400 invalid_cursor`
 (start again without one).
+
+## Removing an alias
+
+`ensure` only adds aliases (it merges with what the mailbox has), so a product
+takes one off with `aliases/remove`, for example when the organization's agent
+domain is degraded or given up. Then leave that alias out of later `ensure`
+calls, or `ensure` adds it back.
+
+- `removed: false` when the mailbox does not hold the alias (repeat-safe);
+  any mailbox state but destroyed.
+- Works whatever the alias domain's state. A removed agent domain stays as a
+  disabled tombstone of the organization and is found by name; an alias whose
+  domain object is gone altogether is matched by its local part among the
+  mailbox's aliases on domains that no longer exist.
+- The permanent address is not an alias and is never removed:
+  `409 permanent_address`. It stays, so the mailbox always keeps an address.
+- Once removed, the alias is free for another mailbox (no `alias_taken`).
+
+The gateway also strips aliases itself: `DELETE /internal/domain-uses/{id}` of
+an `agent_mail` use takes every alias on that hostname off every account of
+the organization before the domain is tombstoned (a failure leaves the use
+active, so the domain service's retry repeats it). So the gap closes even when
+the product does not call `aliases/remove`.
 
 ## Who a mailbox may mail
 
@@ -360,6 +384,7 @@ zero quotas, marked `state=destroyed`. So:
 | 429 | `send_limit_reached` | The mailbox's hourly limit is spent (`Retry-After`) |
 | 409 | `mailbox_owned_elsewhere` | `ensure` of an id another product holds |
 | 409 | `mailbox_destroyed` | `ensure` of a destroyed mailbox |
+| 409 | `permanent_address` | `aliases/remove` named the permanent address |
 | 409 | `alias_taken` | An alias is already another account's address |
 | 409 | `alias_domain_not_active` | An alias domain is not an active agent domain of the organization |
 | 422 | `invalid_owner` | `tenant_id`/`organization_id` cannot form a mail domain label |

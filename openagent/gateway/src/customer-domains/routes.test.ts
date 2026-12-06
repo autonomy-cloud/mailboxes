@@ -81,6 +81,10 @@ async function start(routeConfig: CustomerDomainsConfig = config) {
         throw new MailboxNotFoundError();
       },
       listOrganizationMailboxMessages: async () => ({ messages: [], next_cursor: null }),
+      removeOrganizationMailboxAlias: async (input) => {
+        if (input.mailboxId === 'foreign') throw new MailboxNotFoundError();
+        return { address: 'mbx-m1@org-orgacme-default.agents.visca.ai', alias: input.alias.toLowerCase(), removed: input.alias.toLowerCase().startsWith('scout') };
+      },
       assertOrganizationMailbox: async (input) => {
         if (input.mailboxId === 'foreign') throw new MailboxNotFoundError();
       },
@@ -552,5 +556,23 @@ describe('outside mail routes', () => {
     })).json()).toMatchObject({ paused: true });
     const cleared = await call('/internal/external-mail/clear-automatic', { token: adminToken, body: clear });
     expect(await cleared.json()).toEqual({ scope: 'mailbox', paused: false, pauses: [] });
+  });
+});
+
+describe('alias removal route', () => {
+  it('removes idempotently and keeps product binding', async () => {
+    const { call } = await start();
+    const owner = { tenant_id: 'default', organization_id: 'orgacme' };
+    const removed = await call('/v1/organization-mailboxes/aliases/remove', {
+      token: townToken, body: { ...owner, mailbox_id: 'm1', alias: 'Scout@agents.acme.com' },
+    });
+    expect([removed.status, await removed.json()]).toEqual([200, {
+      address: 'mbx-m1@org-orgacme-default.agents.visca.ai', alias: 'scout@agents.acme.com', removed: true,
+    }]);
+    const foreign = await call('/v1/organization-mailboxes/aliases/remove', {
+      token: townToken, body: { ...owner, mailbox_id: 'foreign', alias: 'scout@agents.acme.com' },
+    });
+    expect(foreign.status).toBe(404);
+    expect((await call('/v1/organization-mailboxes/aliases/remove', { token: townToken, body: { ...owner, mailbox_id: 'm1' } })).status).toBe(400);
   });
 });

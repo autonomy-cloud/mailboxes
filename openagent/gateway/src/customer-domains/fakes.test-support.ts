@@ -17,6 +17,8 @@ export class MemoryDomainUseStore implements DomainUseStore {
   signatures = new Map<string, StoredSignature & { domainId: string; tenantId: string; privateKeyPkcs1Pem: string }>();
   #next = 1;
   failNextSignature = false;
+  /** Aliases by account id: `{ domainId, name }` (stands in for the mail server's accounts). */
+  accountAliases = new Map<string, { tenantId: string; aliases: Array<{ domainId: string; name: string }> }>();
 
   async ensureOrganizationTenant(owner: Owner): Promise<string> {
     const name = organizationTenantName(owner);
@@ -96,6 +98,17 @@ export class MemoryDomainUseStore implements DomainUseStore {
 
   async deleteSignature(id: string): Promise<void> {
     this.signatures.delete(id);
+  }
+
+  async removeAliasesOnDomain(domainId: string, tenantId: string): Promise<number> {
+    let changed = 0;
+    for (const account of this.accountAliases.values()) {
+      if (account.tenantId !== tenantId) continue;
+      const keep = account.aliases.filter((alias) => alias.domainId !== domainId);
+      if (keep.length !== account.aliases.length) changed += 1;
+      account.aliases = keep;
+    }
+    return changed;
   }
 }
 

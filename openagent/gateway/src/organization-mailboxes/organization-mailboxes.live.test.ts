@@ -109,6 +109,15 @@ describe.skipIf(!base || !townToken)('organization mailboxes against a live gate
     expect((await call('ensure', { mailbox_id: 'bob', display_name: 'Bob', aliases: [] })).body.error).toBe('mailbox_destroyed');
     expect((await call('ensure', { mailbox_id: 'bob2', display_name: 'Bob', aliases: [`bob@${domain}`] })).status).toBe(201);
     await call('destroy', { mailbox_id: 'bob2' });
+
+    // One alias comes off; it is then free for another mailbox.
+    expect((await call('aliases/remove', { mailbox_id: 'ada', alias: `ADA@${domain}` })).body)
+      .toEqual({ address: `mbx-ada@${domain}`, alias: `ada@${domain}`, removed: true });
+    expect((await call('aliases/remove', { mailbox_id: 'ada', alias: `ada@${domain}` })).body.removed).toBe(false);
+    expect((await call('aliases/remove', { mailbox_id: 'ada', alias: `mbx-ada@${domain}` })).body.error).toBe('permanent_address');
+    if (castToken) expect((await call('aliases/remove', { mailbox_id: 'ada', alias: `x@${domain}` }, { token: castToken })).status).toBe(404);
+    expect((await call('ensure', { mailbox_id: 'ada3', display_name: 'Ada', aliases: [`ada@${domain}`] })).status).toBe(201);
+    await call('destroy', { mailbox_id: 'ada3' });
     await call('destroy', { mailbox_id: 'ada' });
   });
 });

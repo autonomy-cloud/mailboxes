@@ -127,6 +127,13 @@ export const organizationMailboxMessageGetSchema = z.object({
   message_id: z.string().regex(/^[A-Za-z0-9_-]{1,255}$/u),
 }).strict();
 
+export const organizationMailboxAliasRemoveSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  alias: emailAddress,
+}).strict();
+
 export const organizationMailboxRetireSchema = z.object({
   tenant_id: organizationId,
   organization_id: organizationId,

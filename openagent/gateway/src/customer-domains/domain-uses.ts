@@ -123,6 +123,9 @@ export class DomainUseService {
       for (const signature of await this.#store.listSignatures(domain.id)) {
         await this.#store.deleteSignature(signature.id);
       }
+      // No mailbox keeps an address on a domain the organization gave up.
+      // Before the tombstone, so a failure here is retried by the next DELETE.
+      if (marker.purpose === 'agent_mail') await this.#store.removeAliasesOnDomain(domain.id, domain.tenantId);
       // Tombstone: the hostname stays reserved to this organization.
       await this.#store.updateDomain(domain.id, { enabled: false, marker: { ...marker, state: 'removed' } });
       return { removed: true };

@@ -9,6 +9,7 @@ import {
   MailboxDestroyedError,
   MailboxNotFoundError,
   MailboxOwnedElsewhereError,
+  PermanentAddressError,
   SenderNotAllowedError,
 } from './marker.js';
 
@@ -153,5 +154,37 @@ describe('destroy', () => {
       .resolves.toMatchObject({ destroyed: false });
     expect(fake.accountByAddress(`mbx-m9@${domain}`)).toBeUndefined();
     await expect(ensure('m9', 'cast')).resolves.toMatchObject({ created: true });
+  });
+});
+
+describe('alias removal', () => {
+  it('takes one alias off, idempotently, and never the permanent address', async () => {
+    const { fake, client, ensure } = setup();
+    const created = await ensure('m1', 'town', [`ada@${domain}`, `scout@${domain}`]);
+    const ref = { owner, mailboxId: 'm1', product: 'town' as const };
+    expect(await client.removeOrganizationMailboxAlias({ ...ref, alias: `Scout@${domain}` }))
+      .toEqual({ address: `mbx-m1@${domain}`, alias: `scout@${domain}`, removed: true });
+    expect([...fake.addresses(created.accountId)].sort()).toEqual([`ada@${domain}`, `mbx-m1@${domain}`]);
+    expect((await client.removeOrganizationMailboxAlias({ ...ref, alias: `scout@${domain}` })).removed).toBe(false);
+    await expect(client.removeOrganizationMailboxAlias({ ...ref, alias: `mbx-m1@${domain}` })).rejects.toBeInstanceOf(PermanentAddressError);
+    // Another product's mailbox, or a missing one, is not found.
+    await expect(client.removeOrganizationMailboxAlias({ ...ref, product: 'cast', alias: `ada@${domain}` }))
+      .rejects.toBeInstanceOf(MailboxNotFoundError);
+    await expect(client.removeOrganizationMailboxAlias({ ...ref, mailboxId: 'none', alias: `ada@${domain}` }))
+      .rejects.toBeInstanceOf(MailboxNotFoundError);
+    // The freed alias can go to another mailbox.
+    await expect(ensure('m2', 'town', [`scout@${domain}`])).resolves.toMatchObject({ created: true });
+  });
+
+  it('removes an alias whose domain no longer exists, matched by its local part', async () => {
+    const { fake, client, ensure } = setup();
+    const created = await ensure('m1', 'town', [`ada@${domain}`]);
+    const account = fake.accounts.get(created.accountId)!;
+    const aliases = account.aliases as Record<string, Record<string, unknown>>;
+    aliases['9'] = { enabled: true, name: 'scout', domainId: 'gone', description: 'x' };
+    const removed = await client.removeOrganizationMailboxAlias({ owner, mailboxId: 'm1', product: 'town', alias: 'scout@agents.gone.example' });
+    expect(removed.removed).toBe(true);
+    expect(Object.values(fake.accounts.get(created.accountId)!.aliases as Record<string, { name: string }>).map((alias) => alias.name))
+      .toEqual(['ada']);
   });
 });
