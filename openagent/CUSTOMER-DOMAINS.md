@@ -141,7 +141,9 @@ The mail server's registry is the system of record; the gateway holds no state.
   lost it (a failure between the two steps), the next call rotates to the next
   selector instead.
 - A hostname belongs to one organization forever: `DELETE` removes the SES
-  identity and keys and leaves a disabled tombstone in that tenant. Another
+  identity and keys, takes every alias on the hostname off the
+  organization's mailboxes (`agent_mail`), and leaves a disabled tombstone in
+  that tenant. Another
   organization, a Cast workspace domain or any unmarked domain is never adopted
   (`409 hostname_owned_elsewhere`). A use id is bound to one
   (organization, hostname, purpose) (`409 use_conflict`). Hostnames must be the

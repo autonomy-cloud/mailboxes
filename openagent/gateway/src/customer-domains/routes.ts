@@ -8,6 +8,7 @@ import {
   externalMailPauseSchema,
   externalMailResumeSchema,
   externalMailStatusSchema,
+  organizationMailboxAliasRemoveSchema,
   organizationMailboxEnsureSchema,
   organizationMailboxMessageGetSchema,
   organizationMailboxMessagesListSchema,
@@ -43,6 +44,7 @@ import {
   MailboxDestroyedError,
   MailboxNotFoundError,
   MailboxOwnedElsewhereError,
+  PermanentAddressError,
   RecipientLimitError,
   RecipientOutsideScopeError,
   SendLimitTooHighError,
@@ -73,6 +75,7 @@ type OrganizationMailboxes = Pick<
   | 'setOrganizationMailboxSendLimit'
   | 'listOrganizationMailboxMessages'
   | 'getOrganizationMailboxMessage'
+  | 'removeOrganizationMailboxAlias'
   | 'assertOrganizationMailbox'
   | 'assertOrganizationHeldBy'
 >;
@@ -315,6 +318,29 @@ export function customerDomainRoutes(input: {
       json(response, mailbox.created ? 201 : 200, mailbox);
       return true;
     }
+    if (url.pathname === '/v1/organization-mailboxes/aliases/remove' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = organizationMailboxAliasRemoveSchema.parse(await readJson(request));
+      const result = await mailboxes.removeOrganizationMailboxAlias({
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
+        mailboxId: body.mailbox_id,
+        product,
+        alias: body.alias,
+      });
+      log({
+        level: 'info',
+        event: 'organization_mailbox.alias_removed',
+        product,
+        tenantId: body.tenant_id,
+        organizationId: body.organization_id,
+        mailboxId: body.mailbox_id,
+        aliasDomain: result.alias.slice(result.alias.lastIndexOf('@') + 1),
+        removed: result.removed,
+      });
+      json(response, 200, result);
+      return true;
+    }
     if (url.pathname === '/v1/organization-mailboxes/retire' && request.method === 'POST') {
       const product = authorizeProduct(request, response);
       if (!product) return true;
@@ -537,6 +563,7 @@ function mapError(error: unknown): {
   if (error instanceof MailboxNotFoundError) return { status: 404, code: 'mailbox_not_found', message: error.message };
   if (error instanceof MailboxOwnedElsewhereError) return { status: 409, code: 'mailbox_owned_elsewhere', message: error.message };
   if (error instanceof MailboxDestroyedError) return { status: 409, code: 'mailbox_destroyed', message: error.message };
+  if (error instanceof PermanentAddressError) return { status: 409, code: 'permanent_address', message: error.message };
   if (error instanceof AliasTakenError) return { status: 409, code: 'alias_taken', message: error.message };
   if (error instanceof SenderNotAllowedError) return { status: 422, code: 'sender_not_allowed', message: error.message };
   if (error instanceof RecipientOutsideScopeError) return { status: 403, code: 'recipient_outside_organization', message: error.message };
