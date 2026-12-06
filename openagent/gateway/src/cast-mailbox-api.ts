@@ -46,10 +46,7 @@ const attachmentSchema = z.object({
   contentBase64: z.string().max(10 * 1024 * 1024).regex(/^[a-z0-9+/]*={0,2}$/iu),
 }).strict();
 
-export const castMailboxSendSchema = z.object({
-  permanentAddress: emailAddress.optional(),
-  workspaceId: immutableId,
-  agentId: immutableId,
+const mailboxSendContentShape = {
   from: sender,
   to: recipientList,
   cc: recipientList,
@@ -61,7 +58,15 @@ export const castMailboxSendSchema = z.object({
   inReplyTo: z.string().trim().max(998).optional(),
   references: z.array(z.string().trim().min(1).max(998)).max(100).default([]),
   attachments: z.array(attachmentSchema).max(32).default([]),
-}).strict().superRefine((value, context) => {
+};
+
+function refineMailboxSendContent(
+  value: {
+    to: string[]; cc: string[]; bcc: string[]; text?: string | undefined; html?: string | undefined;
+    subject: string; messageId?: string | undefined; inReplyTo?: string | undefined; references: string[];
+  },
+  context: z.core.$RefinementCtx,
+): void {
   if (value.to.length + value.cc.length + value.bcc.length === 0) {
     context.addIssue({ code: 'custom', message: 'At least one recipient is required' });
   }
@@ -78,7 +83,111 @@ export const castMailboxSendSchema = z.object({
       context.addIssue({ code: 'custom', message: `${name} must not contain line breaks` });
     }
   }
-});
+}
+
+export const castMailboxSendSchema = z.object({
+  permanentAddress: emailAddress.optional(),
+  workspaceId: immutableId,
+  agentId: immutableId,
+  ...mailboxSendContentShape,
+}).strict().superRefine(refineMailboxSendContent);
+
+const organizationId = z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/u);
+
+const sendsPerHour = z.number().int().min(1).max(10_000);
+
+export const organizationMailboxEnsureSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  display_name: z.string().trim().min(1).max(256),
+  aliases: z.array(emailAddress).max(64).default([]),
+  sends_per_hour: sendsPerHour.optional(),
+}).strict();
+
+export const organizationMailboxSendLimitSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  sends_per_hour: sendsPerHour,
+}).strict();
+
+export const organizationMailboxMessagesListSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  cursor: z.string().min(1).max(400).optional(),
+  limit: z.number().int().min(1).max(50).default(20),
+}).strict();
+
+export const organizationMailboxMessageGetSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  message_id: z.string().regex(/^[A-Za-z0-9_-]{1,255}$/u),
+}).strict();
+
+export const organizationMailboxAliasRemoveSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  alias: emailAddress,
+}).strict();
+
+export const organizationMailboxRetireSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+}).strict();
+
+/**
+ * The product's signed approval token for outside mail (see
+ * `organization-mailboxes/approval.ts`): bound to the mailbox and this exact
+ * message, short-lived and used once.
+ */
+export const externalApprovalSchema = z.string().min(3).max(4096).regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u);
+
+// An organization mailbox may leave out `from` (its own platform alias, or its
+// permanent address, with its display name) and `messageId` (generated).
+// `external_approval` is required when any recipient is outside this server.
+export const organizationMailboxSendSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  ...mailboxSendContentShape,
+  from: mailboxSendContentShape.from.optional(),
+  messageId: mailboxSendContentShape.messageId.optional(),
+  external_approval: externalApprovalSchema.optional(),
+}).strict().superRefine(refineMailboxSendContent);
+
+/** Outside-mail kill switches: no `mailbox_id` names the whole organization. */
+export const externalMailPauseSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+  reason: z.string().trim().max(200).refine((value) => !/[\r\n]/u.test(value), 'reason must be one line').default(''),
+}).strict();
+
+export const externalMailResumeSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+}).strict();
+
+/** Operators only: clears the automatic (bounce/complaint) pause. */
+export const clearAutomaticPauseSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+  cleared_by: z.string().regex(/^[A-Za-z0-9_.@-]{1,128}$/u),
+  reason: z.string().trim().min(1).max(200).refine((value) => !/[\r\n]/u.test(value), 'reason must be one line'),
+}).strict();
+
+export const externalMailStatusSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+}).strict();
 
 export const castCalendarEventSchema = z.object({
   title: z.string().trim().min(1).max(512),

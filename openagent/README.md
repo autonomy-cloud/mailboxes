@@ -20,32 +20,14 @@ docker compose --env-file openagent/.env \
 
 The gateway health endpoints are `/health/live` and `/health/ready`.
 
-For local tenant routing, Identity must use
-`ENDPOINT=http://127.0.0.1:6201` for the default tenant and
-`ADMIN_ENDPOINT=http://localhost:6201` for the admin tenant. This ensures the
-issuer's discovery document and JWKS expose the same signing key used for agent
-tokens.
-
 The Stalwart image is built from this fork with the AGPL feature set. The first
 build compiles the Rust server and storage backends and can take a while on a
 small machine; later builds use the Docker cache.
 
 ## Gateway API
 
-The legacy endpoint remains available and requires an OpenAgent Identity bearer
-token for audience `https://mail.openagent.md`.
-
-```http
-POST /v1/mailboxes/ensure
-Authorization: Bearer <agent-mail-token>
-```
-
-The response contains only the calling agent's address, Stalwart account ID,
-and protocol discovery URLs. The same bearer token is then used directly with
-Stalwart JMAP.
-
-Cast-native endpoints use a separate service bearer token configured through
-`CAST_MAILBOX_GATEWAY_TOKEN` (minimum 32 characters):
+Every mailbox endpoint is private to Cast and requires the service bearer
+token configured through `CAST_MAILBOX_GATEWAY_TOKEN` (minimum 32 characters):
 
 ```http
 POST /v1/cast/mailboxes/ensure
@@ -57,7 +39,7 @@ Content-Type: application/json
 
 `ensure` accepts `workspaceId`, `agentId`, `displayName`, `permanentAddress`,
 and `aliases`. It derives and validates the canonical address
-`agt-<agent-id>@wsp-<workspace-id>.agents.openagent.md`, then idempotently
+`agt-<agent-id>@wsp-<workspace-id>.<OPENAGENT_MAIL_DOMAIN>`, then idempotently
 creates the workspace tenant, tenant-owned domain, and tenant-owned mailbox.
 `LEGACY_AGENT_MAIL_DOMAINS` is an empty-by-default comma/space separated cleanup
 allowlist. After the replacement mailbox is fully ensured, the gateway removes
@@ -88,6 +70,33 @@ To, Cc or Bcc recipient rejects the entire request with HTTP 403 and
 `external_delivery_disabled`, before upload or submission. Internal mail and
 mailbox/alias provisioning remain available. Keep this flag false during the
 domain-only rollout; the hosted mail policy also denies external SMTP egress.
+
+Turning the flag on does not open sending by itself. Cast agent mailboxes
+(`/v1/cast/mailboxes/send`) stay internal-only unless
+`CAST_MAILBOX_EXTERNAL_DELIVERY=true`; organization mailboxes need their own
+switches, a signed approval and shared state (`ORGANIZATION-MAILBOXES.md`).
+Turning the flag on does not open sending by itself. A message with an external
+recipient is still refused whole, with HTTP 403 and before upload or
+submission, unless it passes every check below. Messages with only local
+recipients are never affected.
+
+| Check | Setting | Refusal code |
+|---|---|---|
+| The sender is a platform address, at `OPENAGENT_MAIL_DOMAIN` or under it. A workspace-owned sender domain is not a sending domain at the relay. | none | `external_sender_not_allowed` |
+| At most 50 recipients on the message, the relay's limit. | none | `external_recipient_limit_exceeded` |
+| Every external recipient is on the allowed list. | `MAIL_EXTERNAL_RECIPIENT_ALLOWLIST`, `MAIL_EXTERNAL_RECIPIENT_POLICY` | `external_recipient_not_allowed` |
+
+`MAIL_EXTERNAL_RECIPIENT_ALLOWLIST` holds entries separated by spaces or commas:
+`name@example.com` for one address, `@example.com` for every address at exactly
+that domain. There is no wildcard and a subdomain is a different domain. The
+default is empty, which admits nobody. `MAIL_EXTERNAL_RECIPIENT_POLICY=open`
+removes the list check; the default is `allowlist`. An invalid entry stops the
+gateway from starting.
+
+The 403 body carries the code in `error`, a sentence in `message` and, for
+`external_recipient_not_allowed`, the refused addresses in `recipients`. The
+gateway logs the code and the number of refused recipients, never the
+addresses. A successful send logs `externalRecipientCount`.
 
 Calendar event projection uses the same bearer token and tenant-bound mailbox:
 
@@ -122,22 +131,6 @@ optional `agent-mail-message-id` headers. The full email ID is emitted by this f
 mail-ingest telemetry event; the gateway and mail-server image must therefore
 be promoted together.
 
-## Real live verification
-
-With Identity running on port 6201 and the mailbox stack healthy, provide a
-default-tenant Management API token and run:
-
-```bash
-cd openagent/gateway
-OPENAGENT_LIVE_MANAGEMENT_TOKEN='<management-api-token>' npm run test:live
-```
-
-The script creates two temporary agents with distinct Ed25519 credentials and
-verifies provisioning, JMAP discovery, a persisted calendar event, a persisted
-contact card, uploaded and read-back file content, cross-account isolation,
-SMTP OAUTHBEARER authentication, and inbox delivery. A successful run ends with
-`"result":"pass"`. It does not use mock identities or mock mail.
-
 ## Production boundary
 
 The Compose stack is a complete local protocol integration, not an
@@ -146,8 +139,9 @@ DNS and MX, SPF, DKIM, DMARC, MTA-STS/TLS-RPT, trusted TLS certificates,
 durable object/database storage, backups with restore tests, rate limits,
 monitoring, and secret-manager delivery of the recovery credential.
 
-The digest-pinned Kubernetes packaging and rollout procedure live in
-`deploy/openagent-mailboxes` and `docs/openagent/production.md`.
+Deployment manifests live in the infrastructure repository, which pins both
+images by digest. `STALWART_SERVER_HOSTNAME` is used only by the one-time
+bootstrap and defaults to `STALWART_MAIL_HOST`.
 
 ## Workspace domain aliases
 
@@ -175,3 +169,11 @@ acceptance runner rejects non-local endpoints and host ports outside 7xxx,
 sends only between synthetic mailboxes, tests old-primary preservation, alias
 provisioning, rename, tenant isolation, sender spoofing, custom-domain key
 setup and persisted delivery, and retires both mailboxes afterwards.
+
+## Customer domains
+
+Records provider for the domain service (`/internal/domain-uses`), system mail
+from `send.<customer-domain>` (`/v1/system-mail/send`), and organization-owned
+agent mailboxes on `agents.<customer-domain>` (`/v1/organization-mailboxes/*`).
+Design, sending-path decision, records, isolation and configuration:
+[CUSTOMER-DOMAINS.md](CUSTOMER-DOMAINS.md).
