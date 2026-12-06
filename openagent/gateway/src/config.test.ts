@@ -224,3 +224,22 @@ describe('outside mail of organization mailboxes', () => {
     expect(() => loadConfig({ ...castNativeEnvironment, MAIL_FEEDBACK_WEBHOOK_SECRET: 'short' })).toThrow(/MAIL_FEEDBACK_WEBHOOK_SECRET/u);
   });
 });
+
+describe('review switches', () => {
+  it('keeps Cast outside mail, receive-only records and the admin route off by default', () => {
+    const config = loadConfig(castNativeEnvironment);
+    expect(config.castMailboxExternalDelivery).toBe(false);
+    expect(config.customerDomains.agentDomainsReceiveOnly).toBe(false);
+    expect(config.customerDomains.mailAdminToken).toBeUndefined();
+    expect(config.customerDomains.organizationMailboxes?.approvalSecrets).toEqual({});
+  });
+
+  it('parses approval secrets per product, with rotation', () => {
+    const a = 'a'.repeat(32);
+    const b = 'b'.repeat(32);
+    expect(loadConfig({ ...castNativeEnvironment, ORGANIZATION_MAILBOX_APPROVAL_SECRETS: `town=${a},${b} cast=${b}` })
+      .customerDomains.organizationMailboxes?.approvalSecrets).toEqual({ town: [a, b], cast: [b] });
+    expect(() => loadConfig({ ...castNativeEnvironment, ORGANIZATION_MAILBOX_APPROVAL_SECRETS: 'town=short' })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, ORGANIZATION_MAILBOX_APPROVAL_SECRETS: `other=${a}` })).toThrow();
+  });
+});

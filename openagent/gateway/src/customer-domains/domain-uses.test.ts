@@ -245,9 +245,16 @@ describe('owners are tenant + organization (contract v1.5)', () => {
 });
 
 describe('receive-only agent mail (no sending provider)', () => {
+  it('is off unless switched on: existing records do not change', async () => {
+    const service = new DomainUseService(new MemoryDomainUseStore(), new DisabledSendingProvider(), settings);
+    const { records } = await service.provision(acmeAgents);
+    expect(records.some((record) => record.name.endsWith('._domainkey.agents.acme.com'))).toBe(true);
+    expect(records).not.toContainEqual({ type: 'TXT', name: 'agents.acme.com', value: 'v=spf1 -all' });
+  });
+
   function disabledSetup() {
     const store = new MemoryDomainUseStore();
-    const service = new DomainUseService(store, new DisabledSendingProvider(), settings);
+    const service = new DomainUseService(store, new DisabledSendingProvider(), { ...settings, receiveOnlyWithoutProvider: true });
     return { store, service };
   }
 
@@ -279,7 +286,9 @@ describe('receive-only agent mail (no sending provider)', () => {
 
   it('adds the report address and leaves system mail unchanged', async () => {
     const store = new MemoryDomainUseStore();
-    const service = new DomainUseService(store, new DisabledSendingProvider(), { ...settings, dmarcReportAddress: 'dmarc@visca.ai' });
+    const service = new DomainUseService(store, new DisabledSendingProvider(), {
+      ...settings, receiveOnlyWithoutProvider: true, dmarcReportAddress: 'dmarc@visca.ai',
+    });
     expect((await service.provision(acmeAgents)).records).toContainEqual(
       { type: 'TXT', name: '_dmarc.agents.acme.com', value: 'v=DMARC1; p=reject; rua=mailto:dmarc@visca.ai' });
     const system = await service.provision(acmeSystem);

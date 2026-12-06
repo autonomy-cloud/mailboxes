@@ -43,7 +43,7 @@ All `POST`, JSON bodies, every body carries `tenant_id`, `organization_id` and `
 | `messages/list` | `cursor?`, `limit?` (1–50, default 20) | `200 {messages: [summary], next_cursor}` newest first |
 | `messages/get` | `message_id` | `200 {summary…, reply_to[], text, message_id, in_reply_to, references[]}` |
 | `external-mail/pause` | `mailbox_id?`, `reason?` (≤200, one line) | `200 {scope, paused, pauses[]}` (below) |
-| `external-mail/resume` | `mailbox_id?`, `clear_automatic?` | `200 {scope, paused, pauses[]}` |
+| `external-mail/resume` | `mailbox_id?` | `200 {scope, paused, pauses[]}` |
 | `external-mail/status` | `mailbox_id?` | `200 {external_enabled, organization: {paused, pauses[]}, mailbox?: {paused, pauses[]}}` |
 
 The `external-mail/*` routes take `mailbox_id` optionally: without it they act
@@ -120,12 +120,21 @@ is the only case where a key does not mean exactly once.
 
 ## Outside mail
 
-Off by default, at two switches, both needed:
+Off by default. All of these are needed:
 
 - `MAIL_PUBLIC_DELIVERY_CONFIGURED=true`: the platform may deliver outside at
-  all (every mailbox, every product);
+  all;
 - `ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS` names the product (`town`,
-  `town cast`; empty by default).
+  `town cast`; empty by default);
+- `ORGANIZATION_MAILBOX_APPROVAL_SECRETS` holds the product's approval signing
+  secret (`town=<secret>[,<next secret>]`, each ≥ 32 characters);
+- shared state (`MAILBOX_STATE_REDIS_URL`): pauses, caps and single-use
+  approvals must hold across replicas, so per-process state refuses outside mail.
+
+Cast's own agent mailboxes (`/v1/cast/mailboxes/send`) have none of the
+controls below, so they never mail outside unless
+`CAST_MAILBOX_EXTERNAL_DELIVERY=true` (default `false`); outside agent mail
+goes through organization mailboxes.
 
 Otherwise any outside to, cc or bcc refuses the whole send with
 `403 external_delivery_disabled`. The platform checks of every external send
@@ -137,19 +146,49 @@ allowlist (`MAIL_EXTERNAL_RECIPIENT_ALLOWLIST`, or `MAIL_EXTERNAL_RECIPIENT_POLI
 
 Then, in this order, before anything is counted, uploaded or queued:
 
-1. **Approval.** The product has already asked a person (or applied its
-   organization's trusted domains); the request carries the record:
+1. **Approval.** A token the product's backend signs after a person approved
+   (or after checking the organization administrators' trusted domains).
+   Agents never hold the secret.
 
-   ```json
-   "external_approval": { "approval_id": "apr_123", "approved_by": "usr_456" }
-   "external_approval": { "auto": "trusted_domain", "domains": ["partner.com"] }
+   ```
+   external_approval = base64url(JSON payload) "." base64url(HMAC-SHA256(secret, <first part>))
+   payload = { "v": 1, "approval_id": "apr_…", "kind": "person" | "trusted_domain",
+               "approved_by": "usr_…" (person: required), "domains": ["partner.com"] (trusted_domain: required),
+               "tenant_id", "organization_id", "mailbox_id", "digest": "<hex>", "exp": <unix seconds> }
    ```
 
-   ids are 1–128 of `A-Z a-z 0-9 _ -`; `domains` 1–20 domain names. Missing,
-   or a trusted-domain approval whose `domains` do not hold every outside
-   recipient's domain: `403 external_approval_required` (`recipients` lists
-   the uncovered ones). Ignored on internal-only sends. It is part of the
-   `Idempotency-Key` body.
+   The gateway refuses (`403 external_approval_invalid`, the reason in
+   `message`) a token that is not signed with the product's secret, has
+   expired, lives longer than 15 minutes, names another mailbox, has another
+   `digest`, was already used, or (trusted domain) does not hold every outside
+   recipient's domain (`recipients` lists those). No token:
+   `403 external_approval_required`. A token is used once (per product and
+   `approval_id`); a send that then fails frees it. Ignored on internal-only
+   sends.
+
+   `digest` binds the approval to the message: the hex SHA-256 of these lines
+   joined by `\n`, each free-text field hashed on its own:
+
+   ```
+   visca-outside-mail-v1
+   from=<from address, lower case; empty when the request leaves it out>
+   to=<to: trimmed, lower case, distinct, sorted, joined by ",">
+   cc=<the same>
+   bcc=<the same>
+   subject=<hex sha256 of subject>
+   text=<hex sha256 of text; empty when absent>
+   html=<hex sha256 of html; empty when absent>
+   attachments=<hex sha256 of each contentBase64 as sent, in order, joined by ",">
+   ```
+
+   Reference vector (`external-mail.test.ts`): from `Ada@Org-Acme-Default.agents.visca.ai`,
+   to `Pat@Partner.com, pat@partner.com, amy@partner.com`, bcc `boss@acme.com`,
+   subject `Quote`, text `Hello\nPat`, one attachment `aGk=` gives
+   `11aac0783157fa8c1d86398f3106a61e8c0737c207227916870efe9394f8bcfa`.
+
+   The gateway cannot read a product's trusted-domain list, so the signed
+   `trusted_domain` token is the product backend's statement that `domains`
+   is that list; the gateway still checks every recipient against it.
 2. **Pauses.** The mailbox or its organization is paused:
    `409 external_mail_paused` with `scope: mailbox|organization` and
    `sources` (who paused it).
@@ -161,9 +200,14 @@ Then, in this order, before anything is counted, uploaded or queued:
    with `scope` and `Retry-After`. All limits are taken together or not at all.
 
 Every outside send writes one audit line, `organization_mailbox.external_send`,
-with product, owner, mailbox, `approval: person|trusted_domain`, `approvalId`
-and `approvedBy` (person), `externalRecipientCount`, `externalDomains` (never
-addresses), `messageId` and `submissionId`.
+with product, owner, mailbox, `approval: person|trusted_domain`, `approvalId`,
+`approvedBy`, `externalRecipientCount`, `externalDomains` (never addresses),
+`messageId` and `submissionId`.
+
+The gateway makes the Message-ID of every outside message itself (a random
+id at the sender's domain), ignoring the request's `messageId`; use the
+answer's `messageId`. Bounce and complaint events are matched by it, so no
+caller can choose an id another organization's message will have.
 
 ### How it leaves
 
@@ -186,10 +230,16 @@ expires:
 
 - `external-mail/pause` sets the calling product's pause (`source` is the
   product), with an optional `reason`. A mailbox scope reaches only the
-  product's own mailboxes (`404 mailbox_not_found` otherwise).
+  product's own mailboxes; the organization scope only an organization in
+  which the product holds a mailbox (`404 mailbox_not_found` otherwise, for
+  all three routes).
 - `external-mail/resume` clears the calling product's own pause. Another
-  product's pause stays; the automatic one (`source: feedback`) is cleared only
-  with `clear_automatic: true`.
+  product's pause and the automatic one (`source: feedback`) stay.
+- The automatic pause is cleared only by an operator:
+  `POST /internal/external-mail/clear-automatic` with `Authorization: Bearer <MAIL_ADMIN_TOKEN>`
+  and `{tenant_id, organization_id, mailbox_id?, cleared_by, reason}`
+  (logged as `organization_mailbox.external_mail_automatic_pause_cleared`;
+  503 without the token).
 - `external-mail/status` shows both scopes and `external_enabled` (both
   switches on for the calling product).
 
@@ -200,8 +250,9 @@ A pause entry is `{source, reason, paused_at}`. Internal mail is never paused.
 events (`Visca-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">` with
 a `MAIL_FEEDBACK_WEBHOOK_SECRET`, several during a rotation) or with a service
 token from the same issuer and audience as `DOMAIN_USES_JWT_*` carrying scope
-`MAIL_FEEDBACK_JWT_SCOPE` (default `mail:feedback-events`; pin the client with
-`MAIL_FEEDBACK_JWT_CLIENT_ID`). With neither configured it answers 503.
+`MAIL_FEEDBACK_JWT_SCOPE` (default `mail:feedback-events`) from exactly the
+client `MAIL_FEEDBACK_JWT_CLIENT_ID` (service tokens are refused without it).
+With neither configured it answers 503.
 
 ```json
 { "events": [ { "id": "evt-1", "type": "bounce", "bounce_type": "permanent",
@@ -211,8 +262,11 @@ token from the same issuer and audience as `DOMAIN_USES_JWT_*` carrying scope
 
 1–100 events per call; `type` is `bounce` or `complaint`; `message_id` is the
 sent message's Message-ID header (the gateway remembers each outside send's
-id for 14 days and finds the mailbox by it). An event id counts once (7 days).
-Only permanent bounces and complaints count, per 24-hour window: at
+id for 14 days and finds the mailbox by it). An event id counts once (7 days);
+it is remembered after it was counted, so a call that failed part-way is
+counted when retried.
+Only permanent bounces and complaints count, per fixed 24-hour window (UTC
+days; outside caps are per clock hour, like the other limits): at
 `ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_BOUNCES` (5) or `…_COMPLAINTS` (2) for one
 mailbox the mailbox is paused, at `ORGANIZATION_EXTERNAL_PAUSE_BOUNCES` (20)
 or `…_COMPLAINTS` (5) for the organization the organization is paused
@@ -223,8 +277,8 @@ signer); it is not built here.
 
 Pauses, counts and the remembered message ids live in Valkey with the other
 state (`MAILBOX_STATE_REDIS_URL`); without it they are per replica, so a pause
-set on one replica is not seen by the others. Do not turn outside mail on
-without shared state. A Valkey flush clears pauses.
+set on one replica is not seen by the others, which is why outside mail is
+refused without it. A Valkey flush clears pauses.
 
 ## Mail from outside
 
@@ -270,7 +324,7 @@ organization, so every record must also cover those subdomains.
 7. **Relay route.** Point the mail server's outbound relay at the provider's
    SMTP endpoint with its credentials (deployment repository).
 8. **Probe.** With one test mailbox, `ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS=town`
-   and the allowlist holding only a test inbox, send one message and check
+   `ORGANIZATION_MAILBOX_APPROVAL_SECRETS`, Valkey, and the allowlist holding only a test inbox, send one message and check
    its headers: DKIM `pass` with `d=agents.visca.ai`, SPF `pass` on
    `bounce.agents.visca.ai`, DMARC `pass`. Then set
    `MAIL_PUBLIC_DELIVERY_CONFIGURED=true` for real use, and widen the
@@ -314,7 +368,8 @@ zero quotas, marked `state=destroyed`. So:
 | 403 | `recipient_outside_organization` | A recipient on this server is outside the product's recipient scope |
 | 422 | `recipient_limit_exceeded` | More recipients on one message than the cap |
 | 422 | `send_limit_too_high` | `sends_per_hour` above the ceiling |
-| 403 | `external_approval_required` | An outside recipient without `external_approval`, or outside its trusted `domains` (`recipients`) |
+| 403 | `external_approval_required` | An outside recipient without `external_approval` |
+| 403 | `external_approval_invalid` | The token is not valid for this send (reason in `message`; `recipients` for trusted domains) |
 | 409 | `external_mail_paused` | Outside mail is paused for the mailbox or organization (`scope`, `sources`) |
 | 429 | `external_send_limit_reached` | Outside recipients past the hourly cap (`scope`, `Retry-After`) |
 | 503 | `service_not_configured` | No product tokens |
@@ -338,10 +393,13 @@ zero quotas, marked `state=destroyed`. So:
 | Variable | Default | |
 |---|---|---|
 | `ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS` | empty | products whose mailboxes may mail outside (`town cast`) |
+| `ORGANIZATION_MAILBOX_APPROVAL_SECRETS` | empty | `town=<secret>[,<next>]`: approval signing secrets; none means no outside mail for that product |
+| `CAST_MAILBOX_EXTERNAL_DELIVERY` | `false` | Cast's own agent mailboxes may mail outside (no approval, caps or pauses there) |
+| `MAIL_ADMIN_TOKEN` | unset | operators' token for clearing automatic pauses |
 | `ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR` | `10` | outside recipients per mailbox per hour |
 | `ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR` | `50` | outside recipients per organization per hour |
 | `ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_BOUNCES` / `_COMPLAINTS` | `5` / `2` | per mailbox per 24 hours |
 | `ORGANIZATION_EXTERNAL_PAUSE_BOUNCES` / `_COMPLAINTS` | `20` / `5` | per organization per 24 hours |
 | `MAIL_FEEDBACK_WEBHOOK_SECRET` | unset | event signing secret(s), ≥ 32 characters, comma-separated |
 | `MAIL_FEEDBACK_JWT_SCOPE` | `mail:feedback-events` | service-token scope (issuer and audience from `DOMAIN_USES_JWT_*`) |
-| `MAIL_FEEDBACK_JWT_CLIENT_ID` | unset | pins the calling client |
+| `MAIL_FEEDBACK_JWT_CLIENT_ID` | unset | the one client whose service tokens are accepted (required for them) |

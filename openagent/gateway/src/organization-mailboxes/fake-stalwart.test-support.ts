@@ -303,6 +303,7 @@ export const testConfig: GatewayConfig = {
   legacyAgentMailDomains: [],
   castDkimSelector: 'cast1',
   mailPublicDeliveryConfigured: false,
+  castMailboxExternalDelivery: false,
   externalRecipientPolicy: 'allowlist',
   externalRecipientAllowlist: { addresses: new Set(), domains: new Set() },
   mailTelemetryWebhookConfigured: false,

@@ -100,9 +100,13 @@ and a failed check refuses the send.
 | MX 10 | `bounce.H` | `feedback-smtp.<region>.amazonses.com` | both; custom MAIL FROM |
 | TXT | `bounce.H` | `v=spf1 include:amazonses.com -all` | both |
 
-**Receive-only agent mail.** While `SYSTEM_MAIL_PROVIDER=disabled` (no sending
-provider), an `agent_mail` use returns only what receiving needs, and forbids
-sending as the host:
+**Receive-only agent mail** (`MAIL_AGENT_DOMAINS_RECEIVE_ONLY=true`, default
+`false`). While `SYSTEM_MAIL_PROVIDER=disabled` (no sending provider), an
+`agent_mail` use then returns only what receiving needs, and forbids sending as
+the host. Records are computed when read, so turning the switch on changes
+every existing agent mail domain's records on its next read (the domain
+service must offer customers the change); leave it off where domains were
+already published with the full set:
 
 | Type | Name | Value |
 |---|---|---|

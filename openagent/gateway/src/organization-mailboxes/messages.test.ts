@@ -24,6 +24,7 @@ function limits(sendsPerHour: number, overrides: Partial<SendLimits> = {}): Send
     externalProducts: new Set(),
     externalRecipientsPerHour: 10,
     organizationExternalRecipientsPerHour: 50,
+    approvalSecrets: {},
     ...overrides,
   };
 }

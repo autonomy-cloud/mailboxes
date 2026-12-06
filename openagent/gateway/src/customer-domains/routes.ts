@@ -4,6 +4,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { ZodError } from 'zod';
 
 import {
+  clearAutomaticPauseSchema,
   externalMailPauseSchema,
   externalMailResumeSchema,
   externalMailStatusSchema,
@@ -20,8 +21,8 @@ import {
   ExternalMailPausedError,
   feedbackEventsSchema,
 } from '../organization-mailboxes/external-mail.js';
+import { ExternalApprovalError } from '../organization-mailboxes/approval.js';
 import {
-  ExternalApprovalRequiredError,
   ExternalSendLimitError,
   IdempotencyKeyInFlightError,
   MailboxIdempotencyKeyReusedError,
@@ -73,6 +74,7 @@ type OrganizationMailboxes = Pick<
   | 'listOrganizationMailboxMessages'
   | 'getOrganizationMailboxMessage'
   | 'assertOrganizationMailbox'
+  | 'assertOrganizationHeldBy'
 >;
 
 export type RouteHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => Promise<boolean>;
@@ -114,16 +116,18 @@ export function customerDomainRoutes(input: {
       externalProducts,
       externalRecipientsPerHour: limits?.externalRecipientsPerHour ?? 10,
       organizationExternalRecipientsPerHour: limits?.organizationExternalRecipientsPerHour ?? 50,
+      approvalSecrets: limits?.approvalSecrets ?? {},
     },
   });
   const feedbackSecrets = config.mailFeedback?.webhookSecrets ?? [];
-  const feedbackVerifier = input.feedbackVerifier ?? (config.domainUsesJwt
+  // A service token is accepted only from the one pinned client.
+  const feedbackVerifier = input.feedbackVerifier ?? (config.domainUsesJwt && config.mailFeedback?.jwtClientId
     ? new ServiceJwtVerifier({
         issuer: config.domainUsesJwt.issuer,
         jwksUrl: config.domainUsesJwt.jwksUrl,
         audience: config.domainUsesJwt.audience,
-        scope: config.mailFeedback?.jwtScope ?? 'mail:feedback-events',
-        ...(config.mailFeedback?.jwtClientId ? { clientId: config.mailFeedback.jwtClientId } : {}),
+        scope: config.mailFeedback.jwtScope,
+        clientId: config.mailFeedback.jwtClientId,
       })
     : undefined);
   const checkedSendLimit = (value: number | undefined) => {
@@ -247,6 +251,31 @@ export function customerDomainRoutes(input: {
       return true;
     }
 
+    // Clearing an automatic (bounce/complaint) pause is a person's decision,
+    // taken through the operators' admin token, never by a product.
+    if (url.pathname === '/internal/external-mail/clear-automatic' && request.method === 'POST') {
+      if (!config.mailAdminToken) {
+        json(response, 503, { error: 'service_not_configured', message: 'The mail admin token is not configured' });
+        return true;
+      }
+      if (!constantTimeEqual(bearerToken(request), config.mailAdminToken)) {
+        json(response, 401, { error: 'invalid_token', message: 'Valid bearer token required' });
+        return true;
+      }
+      const body = clearAutomaticPauseSchema.parse(await readJson(request));
+      const scope = {
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
+        ...(body.mailbox_id ? { mailboxId: body.mailbox_id } : {}),
+      };
+      const pauses = await controls.resume(scope, 'feedback');
+      log({
+        level: 'warn', event: 'organization_mailbox.external_mail_automatic_pause_cleared', ...scopeLog(body),
+        clearedBy: body.cleared_by, reason: body.reason, stillPaused: pauses.length > 0,
+      });
+      json(response, 200, { scope: body.mailbox_id ? 'mailbox' : 'organization', paused: pauses.length > 0, pauses });
+      return true;
+    }
+
     // Product calls.
     if (url.pathname === '/v1/system-mail/send' && request.method === 'POST') {
       const product = authorizeProduct(request, response);
@@ -358,11 +387,8 @@ export function customerDomainRoutes(input: {
       if (!product) return true;
       const body = externalMailResumeSchema.parse(await readJson(request));
       const scope = await pauseScope(product, body);
-      const pauses = await controls.resume(scope, product, body.clear_automatic);
-      log({
-        level: 'info', event: 'organization_mailbox.external_mail_resumed', product, ...scopeLog(body),
-        clearAutomatic: body.clear_automatic, stillPaused: pauses.length > 0,
-      });
+      const pauses = await controls.resume(scope, product);
+      log({ level: 'info', event: 'organization_mailbox.external_mail_resumed', product, ...scopeLog(body), stillPaused: pauses.length > 0 });
       json(response, 200, { scope: body.mailbox_id ? 'mailbox' : 'organization', paused: pauses.length > 0, pauses });
       return true;
     }
@@ -425,7 +451,11 @@ export function customerDomainRoutes(input: {
     body: { tenant_id: string; organization_id: string; mailbox_id?: string | undefined },
   ): Promise<{ owner: { tenantId: string; organizationId: string }; mailboxId?: string }> {
     const owner = { tenantId: body.tenant_id, organizationId: body.organization_id };
-    if (!body.mailbox_id) return { owner };
+    if (!body.mailbox_id) {
+      // The organization scope only for a product that holds a mailbox in it.
+      await mailboxes.assertOrganizationHeldBy(owner, product);
+      return { owner };
+    }
     await mailboxes.assertOrganizationMailbox({ owner, mailboxId: body.mailbox_id, product });
     return { owner, mailboxId: body.mailbox_id };
   }
@@ -519,9 +549,9 @@ function mapError(error: unknown): {
       ...(error.recipients.length > 0 ? { extra: { recipients: error.recipients } } : {}),
     };
   }
-  if (error instanceof ExternalApprovalRequiredError) {
+  if (error instanceof ExternalApprovalError) {
     return {
-      status: 403, code: 'external_approval_required', message: error.message,
+      status: 403, code: error.code, message: error.message,
       ...(error.recipients.length > 0 ? { extra: { recipients: error.recipients } } : {}),
     };
   }

@@ -133,20 +133,12 @@ export const organizationMailboxRetireSchema = z.object({
   mailbox_id: immutableId,
 }).strict();
 
-const approvalId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u);
-const trustedDomain = z.string().trim().toLowerCase().max(253)
-  .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/u);
-
 /**
- * The caller's record that outside mail was approved: by a person
- * (`approval_id`, `approved_by`), or automatically because every outside
- * recipient is in a domain the organization trusts (`domains`, which the
- * gateway checks against the recipients).
+ * The product's signed approval token for outside mail (see
+ * `organization-mailboxes/approval.ts`): bound to the mailbox and this exact
+ * message, short-lived and used once.
  */
-export const externalApprovalSchema = z.union([
-  z.object({ approval_id: approvalId, approved_by: approvalId }).strict(),
-  z.object({ auto: z.literal('trusted_domain'), domains: z.array(trustedDomain).min(1).max(20) }).strict(),
-]);
+export const externalApprovalSchema = z.string().min(3).max(4096).regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u);
 
 // An organization mailbox may leave out `from` (its own platform alias, or its
 // permanent address, with its display name) and `messageId` (generated).
@@ -173,8 +165,15 @@ export const externalMailResumeSchema = z.object({
   tenant_id: organizationId,
   organization_id: organizationId,
   mailbox_id: immutableId.optional(),
-  // Also clears the automatic pause from bounces and complaints.
-  clear_automatic: z.boolean().default(false),
+}).strict();
+
+/** Operators only: clears the automatic (bounce/complaint) pause. */
+export const clearAutomaticPauseSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+  cleared_by: z.string().regex(/^[A-Za-z0-9_.@-]{1,128}$/u),
+  reason: z.string().trim().min(1).max(200).refine((value) => !/[\r\n]/u.test(value), 'reason must be one line'),
 }).strict();
 
 export const externalMailStatusSchema = z.object({

@@ -112,10 +112,9 @@ export class ExternalMailControls {
     return this.#scopePauses(scope);
   }
 
-  /** Clears `source`'s own pause and, with `clearAutomatic`, the bounce/complaint one. */
-  async resume(scope: PauseScope, source: PauseSource, clearAutomatic = false): Promise<Pause[]> {
+  /** Clears `source`'s own pause (`feedback` only through the admin route). */
+  async resume(scope: PauseScope, source: PauseSource): Promise<Pause[]> {
     await this.#state.clearFlag(scopeKey(scope), source);
-    if (clearAutomatic) await this.#state.clearFlag(scopeKey(scope), 'feedback');
     return this.#scopePauses(scope);
   }
 
@@ -134,17 +133,22 @@ export class ExternalMailControls {
   async ingest(events: readonly FeedbackEvent[]): Promise<FeedbackResult> {
     const result: FeedbackResult = { accepted: 0, duplicates: 0, unmatched: 0, paused: [] };
     for (const event of events) {
-      if (!(await this.#state.remember(eventKey(event.id), '1', EVENT_MEMORY_SECONDS))) {
+      // Remembered only once counted, so a failure part-way is counted on retry.
+      if (await this.#state.recall(eventKey(event.id))) {
         result.duplicates += 1;
         continue;
       }
       const stored = await this.#state.recall(sentKey(event.message_id));
       if (!stored) {
         result.unmatched += 1;
+        await this.#state.remember(eventKey(event.id), '1', EVENT_MEMORY_SECONDS);
         continue;
       }
       result.accepted += 1;
-      if (event.type === 'bounce' && event.bounce_type !== 'permanent') continue;
+      if (event.type === 'bounce' && event.bounce_type !== 'permanent') {
+        await this.#state.remember(eventKey(event.id), '1', EVENT_MEMORY_SECONDS);
+        continue;
+      }
       const ref = JSON.parse(stored) as SentRef;
       const owner: Owner = { tenantId: ref.t, organizationId: ref.o };
       const kind = event.type === 'bounce' ? 'bounces' : 'complaints';
@@ -162,6 +166,7 @@ export class ExternalMailControls {
         await this.pause({ owner }, 'feedback', `${organizationCount} ${kind} in 24 hours`);
         result.paused.push({ scope: 'organization', tenant_id: ref.t, organization_id: ref.o });
       }
+      await this.#state.remember(eventKey(event.id), '1', EVENT_MEMORY_SECONDS);
     }
     return result;
   }

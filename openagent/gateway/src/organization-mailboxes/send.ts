@@ -2,6 +2,7 @@ import type { RecipientScope } from '../config.js';
 import type { Owner } from '../customer-domains/hostnames.js';
 import type { Product } from '../customer-domains/templates.js';
 import type { OrganizationMailboxSendContent, SentCastMailboxMessage, StalwartClient } from '../stalwart-client.js';
+import { ExternalApprovalError, outsideMailDigest, verifyApproval, type ApprovalPayload } from './approval.js';
 import { ExternalMailControls } from './external-mail.js';
 import { idempotencyFingerprint, type MailboxStateStore } from './state-store.js';
 
@@ -32,28 +33,12 @@ export class ExternalSendLimitError extends Error {
   }
 }
 
-/** An outside recipient without the caller's approval, or outside the trusted domains it named. */
-export class ExternalApprovalRequiredError extends Error {
-  constructor(readonly recipients: readonly string[] = []) {
-    super(recipients.length > 0
-      ? 'An outside recipient is not in the approved trusted domains'
-      : 'Mail to an outside recipient needs external_approval');
-  }
-}
-
-/**
- * The caller's record that a person approved this outside send, or that
- * every outside recipient is in a domain its organization trusts.
- */
-export type ExternalApproval =
-  | { approval_id: string; approved_by: string }
-  | { auto: 'trusted_domain'; domains: string[] };
-
 export type OrganizationMailboxSend = OrganizationMailboxSendContent & {
   owner: Owner;
   mailboxId: string;
   product: Product;
-  external_approval?: ExternalApproval | undefined;
+  /** The product's signed approval token (`approval.ts`); required for outside recipients. */
+  external_approval?: string | undefined;
 };
 
 /**
@@ -70,9 +55,11 @@ export type OrganizationMailboxSend = OrganizationMailboxSendContent & {
  *   reaches per hour. Replays are not counted.
  * - Recipients are limited per message and, by product, to the sender's own
  *   organization unless the product's scope is `server`.
- * - Outside recipients need public delivery, the product's switch, the
- *   caller's `external_approval`, no pause on the mailbox or organization and
- *   room in the outside hourly caps; each outside send is logged for audit.
+ * - Outside recipients need public delivery, the product's switch and
+ *   approval secret, shared state, the product's signed single-use
+ *   `external_approval` for this exact message, no pause on the mailbox or
+ *   organization and room in the outside hourly caps. The gateway makes the
+ *   Message-ID of outside mail itself. Each outside send is logged for audit.
  */
 export class OrganizationMailboxSender {
   readonly #client: Pick<StalwartClient, 'sendOrganizationMailbox'>;
@@ -80,6 +67,7 @@ export class OrganizationMailboxSender {
   readonly #limits: SendLimits;
   readonly #controls: ExternalMailControls;
   readonly #log: (entry: Record<string, unknown>) => void;
+  readonly #now: () => number;
 
   constructor(input: {
     client: Pick<StalwartClient, 'sendOrganizationMailbox'>;
@@ -87,7 +75,9 @@ export class OrganizationMailboxSender {
     limits: SendLimits;
     controls?: ExternalMailControls;
     log?: (entry: Record<string, unknown>) => void;
+    now?: () => number;
   }) {
+    this.#now = input.now ?? Date.now;
     this.#client = input.client;
     this.#state = input.state;
     this.#limits = input.limits;
@@ -121,40 +111,63 @@ export class OrganizationMailboxSender {
   }
 
   async #send(request: OrganizationMailboxSend): Promise<SentCastMailboxMessage> {
-    const { owner, mailboxId, product, external_approval: approval, ...content } = request;
+    const { owner, mailboxId, product, external_approval: token, ...content } = request;
     const mailbox = `${owner.tenantId}\n${owner.organizationId}\n${mailboxId}`;
     const organization = `${owner.tenantId}\n${owner.organizationId}`;
+    const secrets = this.#limits.approvalSecrets[product] ?? [];
+    // Outside mail needs the product's switch, its approval secret and state
+    // every replica shares (pauses, caps, single-use approvals).
+    const externalAllowed = this.#limits.externalProducts.has(product) && secrets.length > 0 &&
+      this.#state.shared;
+    let approval: ApprovalPayload | undefined;
+    let usedKey: string | undefined;
     let externalDomains: string[] = [];
-    const result = await this.#client.sendOrganizationMailbox({ ...content, owner, mailboxId, product }, {
-      recipientScope: this.#limits.recipientScopes[product],
-      maxRecipients: this.#limits.maxRecipients,
-      externalAllowed: this.#limits.externalProducts.has(product),
-      // Only a send that passed every sender and recipient check is counted.
-      beforeSubmit: async (marker, recipientCount, externalRecipients) => {
-        const external = externalRecipients.length;
-        if (external > 0) {
-          assertApproved(approval, externalRecipients);
-          await this.#controls.assertNotPaused(owner, mailboxId);
-          externalDomains = [...new Set(externalRecipients.map((recipient) => recipient.slice(recipient.lastIndexOf('@') + 1)))].sort();
-        }
-        const taken = await this.#state.takeHourly([
-          { key: `messages\n${mailbox}`, limit: marker.sendsPerHour ?? this.#limits.sendsPerHour, weight: 1 },
-          { key: `recipients\n${mailbox}`, limit: this.#limits.recipientsPerHour, weight: recipientCount },
-          ...(external > 0
-            ? [
-                { key: `external-recipients\n${mailbox}`, limit: this.#limits.externalRecipientsPerHour, weight: external },
-                { key: `organization-external-recipients\n${organization}`, limit: this.#limits.organizationExternalRecipientsPerHour, weight: external },
-              ]
-            : []),
-        ]);
-        if (taken.ok) return;
-        if (taken.key.startsWith('external-recipients\n')) throw new ExternalSendLimitError('mailbox', taken.retryAfterSeconds);
-        if (taken.key.startsWith('organization-external-recipients\n')) {
-          throw new ExternalSendLimitError('organization', taken.retryAfterSeconds);
-        }
-        throw new MailboxSendLimitError(taken.retryAfterSeconds);
-      },
-    });
+    let result: SentCastMailboxMessage;
+    try {
+      result = await this.#client.sendOrganizationMailbox({ ...content, owner, mailboxId, product }, {
+        recipientScope: this.#limits.recipientScopes[product],
+        maxRecipients: this.#limits.maxRecipients,
+        externalAllowed,
+        // Only a send that passed every sender and recipient check is counted.
+        beforeSubmit: async (marker, recipientCount, externalRecipients) => {
+          const external = externalRecipients.length;
+          if (external > 0) {
+            approval = verifyApproval({
+              token, secrets, owner, mailboxId, digest: outsideMailDigest(content), externalRecipients,
+              nowSeconds: Math.floor(this.#now() / 1_000),
+            });
+            await this.#controls.assertNotPaused(owner, mailboxId);
+            const key = `approval-used\n${product}\n${approval.approval_id}`;
+            const ttl = Math.max(60, approval.exp - Math.floor(this.#now() / 1_000) + 120);
+            if (!(await this.#state.remember(key, '1', ttl))) {
+              throw new ExternalApprovalError('external_approval_invalid', 'external_approval was already used');
+            }
+            usedKey = key;
+            externalDomains = [...new Set(externalRecipients.map((recipient) => recipient.slice(recipient.lastIndexOf('@') + 1)))].sort();
+          }
+          const taken = await this.#state.takeHourly([
+            { key: `messages\n${mailbox}`, limit: marker.sendsPerHour ?? this.#limits.sendsPerHour, weight: 1 },
+            { key: `recipients\n${mailbox}`, limit: this.#limits.recipientsPerHour, weight: recipientCount },
+            ...(external > 0
+              ? [
+                  { key: `external-recipients\n${mailbox}`, limit: this.#limits.externalRecipientsPerHour, weight: external },
+                  { key: `organization-external-recipients\n${organization}`, limit: this.#limits.organizationExternalRecipientsPerHour, weight: external },
+                ]
+              : []),
+          ]);
+          if (taken.ok) return;
+          if (taken.key.startsWith('external-recipients\n')) throw new ExternalSendLimitError('mailbox', taken.retryAfterSeconds);
+          if (taken.key.startsWith('organization-external-recipients\n')) {
+            throw new ExternalSendLimitError('organization', taken.retryAfterSeconds);
+          }
+          throw new MailboxSendLimitError(taken.retryAfterSeconds);
+        },
+      });
+    } catch (error) {
+      // A send that did not go out does not use up its approval.
+      if (usedKey) await this.#state.forget(usedKey).catch(() => undefined);
+      throw error;
+    }
     if (result.externalRecipientCount > 0 && approval) {
       // The audit record of every outside send: who approved it, never the addresses.
       this.#log({
@@ -164,9 +177,9 @@ export class OrganizationMailboxSender {
         tenantId: owner.tenantId,
         organizationId: owner.organizationId,
         mailboxId,
-        ...('auto' in approval
-          ? { approval: 'trusted_domain' }
-          : { approval: 'person', approvalId: approval.approval_id, approvedBy: approval.approved_by }),
+        approval: approval.kind,
+        approvalId: approval.approval_id,
+        ...(approval.approved_by ? { approvedBy: approval.approved_by } : {}),
         externalRecipientCount: result.externalRecipientCount,
         externalDomains,
         messageId: result.messageId,
@@ -185,14 +198,6 @@ export class OrganizationMailboxSender {
   }
 }
 
-function assertApproved(approval: ExternalApproval | undefined, externalRecipients: readonly string[]): void {
-  if (!approval) throw new ExternalApprovalRequiredError();
-  if (!('auto' in approval)) return;
-  const trusted = new Set(approval.domains.map((domain) => domain.toLowerCase()));
-  const refused = externalRecipients.filter((recipient) => !trusted.has(recipient.slice(recipient.lastIndexOf('@') + 1)));
-  if (refused.length > 0) throw new ExternalApprovalRequiredError(refused);
-}
-
 /** The gateway's send limits for organization mailboxes (config `organizationMailboxes`). */
 export type SendLimits = {
   /** Messages per hour for a mailbox without its own limit. */
@@ -207,4 +212,6 @@ export type SendLimits = {
   /** Outside recipients per hour, per mailbox and per organization. */
   externalRecipientsPerHour: number;
   organizationExternalRecipientsPerHour: number;
+  /** Each product's approval signing secrets; a product without one cannot mail outside. */
+  approvalSecrets: Readonly<Partial<Record<Product, readonly string[]>>>;
 };

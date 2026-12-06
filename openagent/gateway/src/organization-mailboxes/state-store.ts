@@ -40,6 +40,7 @@ export interface MailboxStateStore {
   /** Keeps `value` under `key` for `ttlSeconds` unless the key is already held; true when written. */
   remember(key: string, value: string, ttlSeconds: number): Promise<boolean>;
   recall(key: string): Promise<string | undefined>;
+  forget(key: string): Promise<void>;
   /** Adds `weight` to `key` in the current fixed window of `windowSeconds`; the window's new total. */
   countWindow(key: string, windowSeconds: number, weight: number): Promise<number>;
   readonly shared: boolean;
@@ -72,7 +73,7 @@ export function idempotencyFingerprint(body: unknown): string {
 }
 
 export class MemoryMailboxStateStore implements MailboxStateStore {
-  readonly shared = false;
+  readonly shared: boolean;
   readonly #entries = new Map<string, { entry: Entry; expiresAt: number }>();
   readonly #windows = new Map<string, { hour: number; count: number }>();
   readonly #flags = new Map<string, Map<string, string>>();
@@ -80,8 +81,10 @@ export class MemoryMailboxStateStore implements MailboxStateStore {
   readonly #counts = new Map<string, { window: number; count: number }>();
   readonly #now: () => number;
 
-  constructor(now: () => number = Date.now) {
+  /** `shared` is for tests that stand in for Valkey; a real process never sets it. */
+  constructor(now: () => number = Date.now, shared = false) {
     this.#now = now;
+    this.shared = shared;
   }
 
   async setFlag(key: string, field: string, value: string): Promise<void> {
@@ -109,6 +112,10 @@ export class MemoryMailboxStateStore implements MailboxStateStore {
     if (existing && existing.expiresAt > now) return false;
     this.#remembered.set(key, { value, expiresAt: now + ttlSeconds * 1_000 });
     return true;
+  }
+
+  async forget(key: string): Promise<void> {
+    this.#remembered.delete(key);
   }
 
   async recall(key: string): Promise<string | undefined> {
@@ -287,6 +294,10 @@ export class RedisMailboxStateStore implements MailboxStateStore {
 
   async recall(key: string): Promise<string | undefined> {
     return (await this.#redis.get(this.#key('mark', key))) ?? undefined;
+  }
+
+  async forget(key: string): Promise<void> {
+    await this.#redis.del(this.#key('mark', key));
   }
 
   async countWindow(key: string, windowSeconds: number, weight: number): Promise<number> {

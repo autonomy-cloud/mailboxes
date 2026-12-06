@@ -11,6 +11,11 @@ const environmentSchema = z.object({
   CAST_MAILBOX_GATEWAY_TOKEN: z.string().min(32).optional(),
   CAST_DKIM_SELECTOR: z.string().trim().regex(/^[a-z0-9][a-z0-9._-]{0,62}$/iu).default('cast1'),
   MAIL_PUBLIC_DELIVERY_CONFIGURED: z.enum(['true', 'false']).default('false'),
+  // Whether Cast's own agent mailboxes (`/v1/cast/mailboxes/send`) may mail
+  // outside once public delivery is on. That path has no approval, outside
+  // caps, pauses or audit, so it stays off; outside agent mail goes through
+  // organization mailboxes.
+  CAST_MAILBOX_EXTERNAL_DELIVERY: z.enum(['true', 'false']).default('false'),
   // Who may be written to outside this mail server once public delivery is on.
   // The default admits nobody: an empty allowlist under the allowlist policy.
   MAIL_EXTERNAL_RECIPIENT_POLICY: z.enum(['allowlist', 'open']).default('allowlist'),
@@ -63,6 +68,9 @@ const environmentSchema = z.object({
   // Products whose organization mailboxes may mail outside this server once
   // MAIL_PUBLIC_DELIVERY_CONFIGURED is on: `town cast`. Empty: none.
   ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS: z.string().default(''),
+  // Each product's secret(s) for signing outside-mail approvals: `town=<secret>[,<next>] cast=<secret>`.
+  // A product without one cannot mail outside.
+  ORGANIZATION_MAILBOX_APPROVAL_SECRETS: z.string().default(''),
   // Outside recipients per hour, per mailbox and per organization (every mailbox together).
   ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(10),
   ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(100_000).default(50),
@@ -76,6 +84,11 @@ const environmentSchema = z.object({
   MAIL_FEEDBACK_WEBHOOK_SECRET: z.string().optional(),
   MAIL_FEEDBACK_JWT_SCOPE: z.string().regex(/^[^\s]+$/u).default('mail:feedback-events'),
   MAIL_FEEDBACK_JWT_CLIENT_ID: z.string().min(1).optional(),
+  // Operators' token for /internal/external-mail/clear-automatic. Unset: that route answers 503.
+  MAIL_ADMIN_TOKEN: z.string().min(32).optional(),
+  // Agent mail domains publish receive-only records (MX, `v=spf1 -all`, `p=reject`) while
+  // SYSTEM_MAIL_PROVIDER=disabled. Records are computed when read: on changes every existing domain's.
+  MAIL_AGENT_DOMAINS_RECEIVE_ONLY: z.enum(['true', 'false']).default('false'),
   MAIL_DKIM_SELECTOR_PREFIX: z.string().trim().regex(/^[a-z][a-z0-9-]{0,20}$/u).default('visca'),
   MAIL_FROM_LABEL: z.string().trim().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u).default('bounce'),
   MAIL_DMARC_REPORT_ADDRESS: z.string().trim().regex(/^[^\s@;,]+@[a-z0-9.-]+$/iu).optional(),
@@ -132,6 +145,7 @@ export type CustomerDomainsConfig = {
     maxRecipients: number;
     recipientScopes: Readonly<Record<'town' | 'cast' | 'mail', RecipientScope>>;
     externalProducts: ReadonlySet<'town' | 'cast' | 'mail'>;
+    approvalSecrets: Readonly<Partial<Record<'town' | 'cast' | 'mail', readonly string[]>>>;
     externalRecipientsPerHour: number;
     organizationExternalRecipientsPerHour: number;
     feedbackThresholds: {
@@ -141,6 +155,10 @@ export type CustomerDomainsConfig = {
       organizationComplaints: number;
     };
   };
+  /** Receive-only agent mail records while no sending provider is configured. */
+  agentDomainsReceiveOnly?: boolean;
+  /** Operators' token for clearing automatic outside-mail pauses. */
+  mailAdminToken?: string;
   /** Bounce/complaint events: accepted signing secrets, and the service-token scope (with `domainUsesJwt`'s issuer). */
   mailFeedback?: {
     webhookSecrets: readonly string[];
@@ -181,6 +199,7 @@ export type GatewayConfig = {
   castMailboxGatewayToken?: string;
   castDkimSelector: string;
   mailPublicDeliveryConfigured: boolean;
+  castMailboxExternalDelivery: boolean;
   externalRecipientPolicy: 'allowlist' | 'open';
   externalRecipientAllowlist: ExternalRecipientAllowlist;
   castAgentMailWebhookUrl?: string;
@@ -207,7 +226,7 @@ const OPTIONAL_CUSTOMER_DOMAIN_KEYS = new Set([
   'DOMAIN_USES_JWT_CLIENT_ID', 'DOMAIN_EVENTS_WEBHOOK_SECRET', 'MAIL_DMARC_REPORT_ADDRESS',
   'SES_REGION', 'SES_ACCOUNT_ID', 'SES_CONFIGURATION_SET', 'DOMAIN_SERVICE_URL',
   'DOMAIN_SERVICE_TOKEN_URL', 'DOMAIN_SERVICE_CLIENT_ID', 'DOMAIN_SERVICE_CLIENT_SECRET',
-  'DOMAIN_SERVICE_RESOURCE', 'MAIL_FEEDBACK_WEBHOOK_SECRET', 'MAIL_FEEDBACK_JWT_CLIENT_ID',
+  'DOMAIN_SERVICE_RESOURCE', 'MAIL_FEEDBACK_WEBHOOK_SECRET', 'MAIL_FEEDBACK_JWT_CLIENT_ID', 'MAIL_ADMIN_TOKEN',
 ]);
 
 export function loadConfig(environment: NodeJS.ProcessEnv = process.env): GatewayConfig {
@@ -234,6 +253,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Gatewa
       : {}),
     castDkimSelector: parsed.CAST_DKIM_SELECTOR.toLowerCase(),
     mailPublicDeliveryConfigured: parsed.MAIL_PUBLIC_DELIVERY_CONFIGURED === 'true',
+    castMailboxExternalDelivery: parsed.CAST_MAILBOX_EXTERNAL_DELIVERY === 'true',
     externalRecipientPolicy: parsed.MAIL_EXTERNAL_RECIPIENT_POLICY,
     externalRecipientAllowlist: parseExternalRecipientAllowlist(parsed.MAIL_EXTERNAL_RECIPIENT_ALLOWLIST),
     ...(parsed.CAST_AGENT_MAIL_WEBHOOK_URL
@@ -327,6 +347,7 @@ function customerDomainsConfig(
       maxRecipients: parsed.ORGANIZATION_MAILBOX_MAX_RECIPIENTS,
       recipientScopes: parseRecipientScopes(parsed.ORGANIZATION_MAILBOX_RECIPIENT_SCOPES),
       externalProducts: parseProducts(parsed.ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS, 'ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS'),
+      approvalSecrets: parseProductSecrets(parsed.ORGANIZATION_MAILBOX_APPROVAL_SECRETS, 'ORGANIZATION_MAILBOX_APPROVAL_SECRETS'),
       externalRecipientsPerHour: parsed.ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR,
       organizationExternalRecipientsPerHour: parsed.ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR,
       feedbackThresholds: {
@@ -336,6 +357,8 @@ function customerDomainsConfig(
         organizationComplaints: parsed.ORGANIZATION_EXTERNAL_PAUSE_COMPLAINTS,
       },
     },
+    agentDomainsReceiveOnly: parsed.MAIL_AGENT_DOMAINS_RECEIVE_ONLY === 'true',
+    ...(parsed.MAIL_ADMIN_TOKEN ? { mailAdminToken: parsed.MAIL_ADMIN_TOKEN } : {}),
     mailFeedback: {
       webhookSecrets: parseWebhookSecrets(parsed.MAIL_FEEDBACK_WEBHOOK_SECRET ?? '', 'MAIL_FEEDBACK_WEBHOOK_SECRET'),
       jwtScope: parsed.MAIL_FEEDBACK_JWT_SCOPE,
@@ -416,6 +439,24 @@ export function parseWebhookSecrets(value: string, environmentName = 'DOMAIN_EVE
   const secrets = [...new Set(value.split(/[ ,]+/u).filter(Boolean))];
   if (secrets.some((secret) => secret.length < 32)) {
     throw new Error(`${environmentName} entries must be at least 32 characters`);
+  }
+  return secrets;
+}
+
+/** `town=<secret>[,<secret>] cast=<secret>`; each secret at least 32 characters. */
+export function parseProductSecrets(value: string, environmentName: string): Partial<Record<'town' | 'cast' | 'mail', string[]>> {
+  const secrets: Partial<Record<'town' | 'cast' | 'mail', string[]>> = {};
+  for (const entry of value.split(/\s+/u).filter(Boolean)) {
+    const separator = entry.indexOf('=');
+    const product = entry.slice(0, separator);
+    if (separator < 0 || (product !== 'town' && product !== 'cast' && product !== 'mail')) {
+      throw new Error(`${environmentName} entries must be <town|cast|mail>=<secret>[,<secret>]`);
+    }
+    const list = entry.slice(separator + 1).split(',').filter(Boolean);
+    if (list.length === 0 || list.some((secret) => secret.length < 32)) {
+      throw new Error(`${environmentName} secrets must be at least 32 characters`);
+    }
+    secrets[product] = [...new Set([...(secrets[product] ?? []), ...list])];
   }
   return secrets;
 }
