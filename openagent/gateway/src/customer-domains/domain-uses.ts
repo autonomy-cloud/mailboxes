@@ -258,6 +258,8 @@ export class DomainUseService {
         mailFromLabel: this.#settings.mailFromLabel,
         spfInclude: this.#provider.spfInclude,
         feedbackMxHost: this.#provider.feedbackMxHost,
+        // Without a sending provider agent mail only receives (no SPF include, no bounce host).
+        receiveOnly: this.#provider.name === 'disabled',
         ...(this.#settings.dmarcReportAddress ? { dmarcReportAddress: this.#settings.dmarcReportAddress } : {}),
       },
     });
