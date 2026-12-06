@@ -222,6 +222,10 @@ export type OrganizationMailMessageSummary = {
   mailbox_id: string;
   thread_id: string | null;
   direction: 'inbound' | 'outbound';
+  /** `outside`: received over SMTP, not from an account on this server. Its `from` is not verified. */
+  origin: 'internal' | 'outside';
+  /** True for every `outside` message: products treat it as high risk (unverified sender, unscanned links). */
+  unscreened: boolean;
   from: string | null;
   from_name: string | null;
   to: string[];
@@ -251,7 +255,16 @@ export class InvalidMessageCursorError extends Error {
   }
 }
 
-const SUMMARY_PROPERTIES = ['id', 'threadId', 'mailboxIds', 'keywords', 'from', 'to', 'cc', 'subject', 'preview', 'receivedAt'] as const;
+/**
+ * Trace headers the mail server prepends to every message it receives over
+ * SMTP (and never to one it delivers from its own accounts). A sender can add
+ * more of them but cannot remove the server's, so their absence proves the
+ * message came from an account on this server.
+ */
+const TRACE_HEADER_PROPERTIES = ['header:Received:all', 'header:Return-Path:all', 'header:Authentication-Results:all'] as const;
+const SUMMARY_PROPERTIES = [
+  'id', 'threadId', 'mailboxIds', 'keywords', 'from', 'to', 'cc', 'subject', 'preview', 'receivedAt', ...TRACE_HEADER_PROPERTIES,
+] as const;
 const MESSAGE_PROPERTIES = [
   ...SUMMARY_PROPERTIES, 'replyTo', 'messageId', 'inReplyTo', 'references', 'textBody', 'htmlBody', 'bodyValues',
 ] as const;
@@ -270,13 +283,31 @@ function messageDirection(email: Record<string, unknown>, roles: Map<string, str
     : 'inbound';
 }
 
+/**
+ * `outside` for any arrived message that carries a trace header (or whose
+ * trace headers could not be read): it came over SMTP, from outside this
+ * server or from a client the gateway does not control, and is unscreened.
+ * `internal` only for mail this server delivered from one of its accounts,
+ * and for this mailbox's own sent copies.
+ */
+function messageOrigin(email: Record<string, unknown>, direction: 'inbound' | 'outbound'): 'internal' | 'outside' {
+  if (direction === 'outbound') return 'internal';
+  return TRACE_HEADER_PROPERTIES.every((property) => Array.isArray(email[property]) && (email[property] as unknown[]).length === 0)
+    ? 'internal'
+    : 'outside';
+}
+
 function messageSummary(email: Record<string, unknown>, mailboxId: string, roles: Map<string, string>): OrganizationMailMessageSummary {
   const from = Array.isArray(email.from) ? email.from.filter(isRecord)[0] : undefined;
+  const direction = messageDirection(email, roles);
+  const origin = messageOrigin(email, direction);
   return {
     id: String(email.id),
     mailbox_id: mailboxId,
     thread_id: typeof email.threadId === 'string' ? email.threadId : null,
-    direction: messageDirection(email, roles),
+    direction,
+    origin,
+    unscreened: origin === 'outside',
     from: typeof from?.email === 'string' ? from.email.toLowerCase() : null,
     from_name: typeof from?.name === 'string' && from.name ? from.name : null,
     to: addressList(email.to),
