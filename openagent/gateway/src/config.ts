@@ -46,6 +46,20 @@ const environmentSchema = z.object({
   DOMAIN_EVENTS_WEBHOOK_SECRET: z.string().optional(),
   // Products calling system mail and organization mailboxes: `town=<token> cast=<token>`.
   PRODUCT_SERVICE_TOKENS: z.string().default(''),
+  // Shared state for organization mailboxes (send idempotency, hourly limits):
+  // redis:// or rediss:// to Valkey. Unset: kept per process, so each replica counts alone.
+  MAILBOX_STATE_REDIS_URL: z.string().regex(/^rediss?:\/\/\S+$/u).optional(),
+  MAILBOX_STATE_KEY_PREFIX: z.string().regex(/^[A-Za-z0-9:_-]{1,64}$/u).default('mail-gateway:'),
+  ORGANIZATION_MAILBOX_SENDS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(20),
+  // The highest hourly send limit a product may set on one mailbox.
+  ORGANIZATION_MAILBOX_MAX_SENDS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(100),
+  // Recipients (to, cc and bcc, each address once) one mailbox may reach per hour, and per message.
+  ORGANIZATION_MAILBOX_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(100_000).default(200),
+  ORGANIZATION_MAILBOX_MAX_RECIPIENTS: z.coerce.number().int().min(1).max(300).default(20),
+  // Whose mailboxes a product's organization mailboxes may mail on this server:
+  // `organization` (the sender's own organization; the default for every product)
+  // or `server` (any local domain). `town=organization cast=server`.
+  ORGANIZATION_MAILBOX_RECIPIENT_SCOPES: z.string().default(''),
   MAIL_DKIM_SELECTOR_PREFIX: z.string().trim().regex(/^[a-z][a-z0-9-]{0,20}$/u).default('visca'),
   MAIL_FROM_LABEL: z.string().trim().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u).default('bounce'),
   MAIL_DMARC_REPORT_ADDRESS: z.string().trim().regex(/^[^\s@;,]+@[a-z0-9.-]+$/iu).optional(),
@@ -92,6 +106,16 @@ export type CustomerDomainsConfig = {
   /** Every currently accepted event signing secret (rotation: add the new one first). */
   domainEventsWebhookSecrets: readonly string[];
   productServiceTokens: ReadonlyMap<string, 'town' | 'cast' | 'mail'>;
+  /** Organization mailboxes: shared state and the default hourly send limit. */
+  organizationMailboxes?: {
+    stateRedisUrl?: string;
+    stateKeyPrefix: string;
+    sendsPerHour: number;
+    maxSendsPerHour: number;
+    recipientsPerHour: number;
+    maxRecipients: number;
+    recipientScopes: Readonly<Record<'town' | 'cast' | 'mail', RecipientScope>>;
+  };
   dkimSelectorPrefix: string;
   mailFromLabel: string;
   dmarcReportAddress?: string;
@@ -263,6 +287,15 @@ function customerDomainsConfig(
       : {}),
     domainEventsWebhookSecrets: parseWebhookSecrets(parsed.DOMAIN_EVENTS_WEBHOOK_SECRET ?? ''),
     productServiceTokens: parseProductServiceTokens(parsed.PRODUCT_SERVICE_TOKENS),
+    organizationMailboxes: {
+      ...(parsed.MAILBOX_STATE_REDIS_URL ? { stateRedisUrl: parsed.MAILBOX_STATE_REDIS_URL } : {}),
+      stateKeyPrefix: parsed.MAILBOX_STATE_KEY_PREFIX,
+      sendsPerHour: parsed.ORGANIZATION_MAILBOX_SENDS_PER_HOUR,
+      maxSendsPerHour: parsed.ORGANIZATION_MAILBOX_MAX_SENDS_PER_HOUR,
+      recipientsPerHour: parsed.ORGANIZATION_MAILBOX_RECIPIENTS_PER_HOUR,
+      maxRecipients: parsed.ORGANIZATION_MAILBOX_MAX_RECIPIENTS,
+      recipientScopes: parseRecipientScopes(parsed.ORGANIZATION_MAILBOX_RECIPIENT_SCOPES),
+    },
     dkimSelectorPrefix: parsed.MAIL_DKIM_SELECTOR_PREFIX,
     mailFromLabel: parsed.MAIL_FROM_LABEL,
     ...(parsed.MAIL_DMARC_REPORT_ADDRESS ? { dmarcReportAddress: parsed.MAIL_DMARC_REPORT_ADDRESS.toLowerCase() } : {}),
@@ -343,6 +376,23 @@ export function parseWebhookSecrets(value: string): string[] {
 }
 
 /** `town=<token> cast=<token>`; each token at least 32 characters and distinct. */
+/** Whose mailboxes an organization mailbox may mail on this server. */
+export type RecipientScope = 'organization' | 'server';
+
+/** `town=organization cast=server`; an unnamed product is `organization`. */
+export function parseRecipientScopes(value: string): Readonly<Record<'town' | 'cast' | 'mail', RecipientScope>> {
+  const scopes: Record<'town' | 'cast' | 'mail', RecipientScope> = { town: 'organization', cast: 'organization', mail: 'organization' };
+  for (const entry of value.split(/[ ,]+/u).filter(Boolean)) {
+    const [product, scope, ...rest] = entry.split('=');
+    if (rest.length > 0 || (product !== 'town' && product !== 'cast' && product !== 'mail') ||
+      (scope !== 'organization' && scope !== 'server')) {
+      throw new Error('ORGANIZATION_MAILBOX_RECIPIENT_SCOPES entries must be <town|cast|mail>=<organization|server>');
+    }
+    scopes[product] = scope;
+  }
+  return scopes;
+}
+
 export function parseProductServiceTokens(value: string): ReadonlyMap<string, 'town' | 'cast' | 'mail'> {
   const tokens = new Map<string, 'town' | 'cast' | 'mail'>();
   for (const entry of value.split(/[ ,]+/u).filter(Boolean)) {
