@@ -60,6 +60,22 @@ const environmentSchema = z.object({
   // `organization` (the sender's own organization; the default for every product)
   // or `server` (any local domain). `town=organization cast=server`.
   ORGANIZATION_MAILBOX_RECIPIENT_SCOPES: z.string().default(''),
+  // Products whose organization mailboxes may mail outside this server once
+  // MAIL_PUBLIC_DELIVERY_CONFIGURED is on: `town cast`. Empty: none.
+  ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS: z.string().default(''),
+  // Outside recipients per hour, per mailbox and per organization (every mailbox together).
+  ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(10),
+  ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(100_000).default(50),
+  // Permanent bounces / complaints in 24 hours that pause outside mail of one mailbox, or of its organization.
+  ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_BOUNCES: z.coerce.number().int().min(1).max(10_000).default(5),
+  ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_COMPLAINTS: z.coerce.number().int().min(1).max(10_000).default(2),
+  ORGANIZATION_EXTERNAL_PAUSE_BOUNCES: z.coerce.number().int().min(1).max(100_000).default(20),
+  ORGANIZATION_EXTERNAL_PAUSE_COMPLAINTS: z.coerce.number().int().min(1).max(100_000).default(5),
+  // Bounce and complaint events from the sending provider: signing secret(s)
+  // (Visca-Signature, like domain events) and/or the scope a service token needs.
+  MAIL_FEEDBACK_WEBHOOK_SECRET: z.string().optional(),
+  MAIL_FEEDBACK_JWT_SCOPE: z.string().regex(/^[^\s]+$/u).default('mail:feedback-events'),
+  MAIL_FEEDBACK_JWT_CLIENT_ID: z.string().min(1).optional(),
   MAIL_DKIM_SELECTOR_PREFIX: z.string().trim().regex(/^[a-z][a-z0-9-]{0,20}$/u).default('visca'),
   MAIL_FROM_LABEL: z.string().trim().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u).default('bounce'),
   MAIL_DMARC_REPORT_ADDRESS: z.string().trim().regex(/^[^\s@;,]+@[a-z0-9.-]+$/iu).optional(),
@@ -115,6 +131,21 @@ export type CustomerDomainsConfig = {
     recipientsPerHour: number;
     maxRecipients: number;
     recipientScopes: Readonly<Record<'town' | 'cast' | 'mail', RecipientScope>>;
+    externalProducts: ReadonlySet<'town' | 'cast' | 'mail'>;
+    externalRecipientsPerHour: number;
+    organizationExternalRecipientsPerHour: number;
+    feedbackThresholds: {
+      mailboxBounces: number;
+      mailboxComplaints: number;
+      organizationBounces: number;
+      organizationComplaints: number;
+    };
+  };
+  /** Bounce/complaint events: accepted signing secrets, and the service-token scope (with `domainUsesJwt`'s issuer). */
+  mailFeedback?: {
+    webhookSecrets: readonly string[];
+    jwtScope: string;
+    jwtClientId?: string;
   };
   dkimSelectorPrefix: string;
   mailFromLabel: string;
@@ -176,7 +207,7 @@ const OPTIONAL_CUSTOMER_DOMAIN_KEYS = new Set([
   'DOMAIN_USES_JWT_CLIENT_ID', 'DOMAIN_EVENTS_WEBHOOK_SECRET', 'MAIL_DMARC_REPORT_ADDRESS',
   'SES_REGION', 'SES_ACCOUNT_ID', 'SES_CONFIGURATION_SET', 'DOMAIN_SERVICE_URL',
   'DOMAIN_SERVICE_TOKEN_URL', 'DOMAIN_SERVICE_CLIENT_ID', 'DOMAIN_SERVICE_CLIENT_SECRET',
-  'DOMAIN_SERVICE_RESOURCE',
+  'DOMAIN_SERVICE_RESOURCE', 'MAIL_FEEDBACK_WEBHOOK_SECRET', 'MAIL_FEEDBACK_JWT_CLIENT_ID',
 ]);
 
 export function loadConfig(environment: NodeJS.ProcessEnv = process.env): GatewayConfig {
@@ -295,6 +326,20 @@ function customerDomainsConfig(
       recipientsPerHour: parsed.ORGANIZATION_MAILBOX_RECIPIENTS_PER_HOUR,
       maxRecipients: parsed.ORGANIZATION_MAILBOX_MAX_RECIPIENTS,
       recipientScopes: parseRecipientScopes(parsed.ORGANIZATION_MAILBOX_RECIPIENT_SCOPES),
+      externalProducts: parseProducts(parsed.ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS, 'ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS'),
+      externalRecipientsPerHour: parsed.ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR,
+      organizationExternalRecipientsPerHour: parsed.ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR,
+      feedbackThresholds: {
+        mailboxBounces: parsed.ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_BOUNCES,
+        mailboxComplaints: parsed.ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_COMPLAINTS,
+        organizationBounces: parsed.ORGANIZATION_EXTERNAL_PAUSE_BOUNCES,
+        organizationComplaints: parsed.ORGANIZATION_EXTERNAL_PAUSE_COMPLAINTS,
+      },
+    },
+    mailFeedback: {
+      webhookSecrets: parseWebhookSecrets(parsed.MAIL_FEEDBACK_WEBHOOK_SECRET ?? '', 'MAIL_FEEDBACK_WEBHOOK_SECRET'),
+      jwtScope: parsed.MAIL_FEEDBACK_JWT_SCOPE,
+      ...(parsed.MAIL_FEEDBACK_JWT_CLIENT_ID ? { jwtClientId: parsed.MAIL_FEEDBACK_JWT_CLIENT_ID } : {}),
     },
     dkimSelectorPrefix: parsed.MAIL_DKIM_SELECTOR_PREFIX,
     mailFromLabel: parsed.MAIL_FROM_LABEL,
@@ -367,12 +412,24 @@ export function parseLinkHosts(value: string): Record<'town' | 'cast' | 'mail', 
   return hosts;
 }
 
-export function parseWebhookSecrets(value: string): string[] {
+export function parseWebhookSecrets(value: string, environmentName = 'DOMAIN_EVENTS_WEBHOOK_SECRET'): string[] {
   const secrets = [...new Set(value.split(/[ ,]+/u).filter(Boolean))];
   if (secrets.some((secret) => secret.length < 32)) {
-    throw new Error('DOMAIN_EVENTS_WEBHOOK_SECRET entries must be at least 32 characters');
+    throw new Error(`${environmentName} entries must be at least 32 characters`);
   }
   return secrets;
+}
+
+/** `town cast`: product names separated by spaces or commas. */
+export function parseProducts(value: string, environmentName: string): ReadonlySet<'town' | 'cast' | 'mail'> {
+  const products = new Set<'town' | 'cast' | 'mail'>();
+  for (const entry of value.split(/[ ,]+/u).filter(Boolean)) {
+    if (entry !== 'town' && entry !== 'cast' && entry !== 'mail') {
+      throw new Error(`${environmentName} entries must be town, cast or mail`);
+    }
+    products.add(entry);
+  }
+  return products;
 }
 
 /** `town=<token> cast=<token>`; each token at least 32 characters and distinct. */

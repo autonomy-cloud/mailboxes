@@ -198,3 +198,29 @@ describe('domain event secrets', () => {
     expect(() => loadConfig({ ...castNativeEnvironment, DOMAIN_EVENTS_WEBHOOK_SECRET: `${current},short` })).toThrow();
   });
 });
+
+describe('outside mail of organization mailboxes', () => {
+  it('is off for every product by default, with low caps and pause thresholds', () => {
+    const mailboxes = loadConfig(castNativeEnvironment).customerDomains.organizationMailboxes;
+    expect(mailboxes?.externalProducts.size).toBe(0);
+    expect(mailboxes).toMatchObject({
+      externalRecipientsPerHour: 10,
+      organizationExternalRecipientsPerHour: 50,
+      feedbackThresholds: { mailboxBounces: 5, mailboxComplaints: 2, organizationBounces: 20, organizationComplaints: 5 },
+    });
+    expect(loadConfig(castNativeEnvironment).customerDomains.mailFeedback).toEqual({ webhookSecrets: [], jwtScope: 'mail:feedback-events' });
+  });
+
+  it('parses the product switch and feedback secrets, and refuses unknown products', () => {
+    const config = loadConfig({
+      ...castNativeEnvironment,
+      ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS: 'town, cast',
+      MAIL_FEEDBACK_WEBHOOK_SECRET: 'f'.repeat(32),
+      MAIL_FEEDBACK_JWT_CLIENT_ID: '',
+    }).customerDomains;
+    expect([...(config.organizationMailboxes?.externalProducts ?? [])]).toEqual(['town', 'cast']);
+    expect(config.mailFeedback?.webhookSecrets).toEqual(['f'.repeat(32)]);
+    expect(() => loadConfig({ ...castNativeEnvironment, ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS: 'town,other' })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, MAIL_FEEDBACK_WEBHOOK_SECRET: 'short' })).toThrow(/MAIL_FEEDBACK_WEBHOOK_SECRET/u);
+  });
+});

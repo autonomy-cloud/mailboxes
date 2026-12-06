@@ -190,8 +190,17 @@ export type OrganizationSendOptions = {
   /** Whose mailboxes it may mail on this server; `organization` when absent. */
   recipientScope?: RecipientScope;
   maxRecipients?: number;
-  /** Runs after every sender and recipient check, before anything is uploaded or queued. */
-  beforeSubmit?: (marker: MailboxMarker, recipientCount: number) => Promise<void>;
+  /**
+   * Whether this mailbox may mail outside this server at all (the product's
+   * switch); `external_delivery_disabled` when false. The platform checks
+   * (public delivery, sender domain, relay cap, allowlist) apply either way.
+   */
+  externalAllowed?: boolean;
+  /**
+   * Runs after every sender and recipient check, before anything is uploaded
+   * or queued; `externalRecipients` are the distinct outside addresses.
+   */
+  beforeSubmit?: (marker: MailboxMarker, recipientCount: number, externalRecipients: readonly string[]) => Promise<void>;
 };
 
 /** One organization mailbox as a product names it. */
@@ -928,8 +937,17 @@ export class StalwartClient {
     }, {
       localRecipientsInTenant: (options.recipientScope ?? 'organization') === 'organization',
       ...(options.maxRecipients === undefined ? {} : { maxRecipients: options.maxRecipients }),
-      ...(options.beforeSubmit ? { beforeSubmit: (count: number) => options.beforeSubmit!(found.marker, count) } : {}),
+      ...(options.externalAllowed === undefined ? {} : { externalAllowed: options.externalAllowed }),
+      ...(options.beforeSubmit
+        ? { beforeSubmit: (count: number, external: readonly string[]) => options.beforeSubmit!(found.marker, count, external) }
+        : {}),
     });
+  }
+
+  /** Resolves when the mailbox is the caller's and not destroyed; `MailboxNotFoundError` otherwise. */
+  async assertOrganizationMailbox(input: OrganizationMailboxRef): Promise<void> {
+    const session = await this.#session();
+    await this.#readableOrganizationMailbox(session.apiUrl, primaryAccountId(session), input);
   }
 
   /** Sets the mailbox's own hourly send cap, kept on its marker. */
@@ -1119,8 +1137,10 @@ export class StalwartClient {
       /** Local recipients must be addresses of the sender's own tenant (organization). */
       localRecipientsInTenant?: boolean;
       maxRecipients?: number;
+      /** Outside recipients are refused (`external_delivery_disabled`) when false. */
+      externalAllowed?: boolean;
       /** Runs after every sender and recipient check, before anything is uploaded or queued. */
-      beforeSubmit?: (recipientCount: number) => Promise<void>;
+      beforeSubmit?: (recipientCount: number, externalRecipients: readonly string[]) => Promise<void>;
     } = {},
   ): Promise<SentCastMailboxMessage> {
     const { canonicalAddress } = scope;
@@ -1189,7 +1209,7 @@ export class StalwartClient {
         localDomains.set(recipientDomain, local);
       }
       if (local) continue;
-      if (!this.#config.mailPublicDeliveryConfigured) throw new ExternalMailDisabledError();
+      if (!this.#config.mailPublicDeliveryConfigured || checks.externalAllowed === false) throw new ExternalMailDisabledError();
       externalRecipients.push(recipient);
     }
     if (externalRecipients.length > 0) {
@@ -1243,7 +1263,7 @@ export class StalwartClient {
       .find((entry) => typeof entry.email === 'string' && entry.email.toLowerCase() === from);
     if (!identity) throw new Error(`Stalwart has no enabled sending identity for ${from}`);
     const identityId = requiredId(identity.id, 'sending identity id');
-    await checks.beforeSubmit?.(recipients.length);
+    await checks.beforeSubmit?.(recipients.length, externalRecipients);
 
     const draftsMailboxId = await this.#draftsMailboxId(session.apiUrl, adminAccountId, accountId);
     const rawMessage = buildRfc5322Message(input, domain);

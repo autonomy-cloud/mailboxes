@@ -4,6 +4,9 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { ZodError } from 'zod';
 
 import {
+  externalMailPauseSchema,
+  externalMailResumeSchema,
+  externalMailStatusSchema,
   organizationMailboxEnsureSchema,
   organizationMailboxMessageGetSchema,
   organizationMailboxMessagesListSchema,
@@ -12,6 +15,14 @@ import {
   organizationMailboxSendSchema,
 } from '../cast-mailbox-api.js';
 import {
+  DEFAULT_FEEDBACK_THRESHOLDS,
+  ExternalMailControls,
+  ExternalMailPausedError,
+  feedbackEventsSchema,
+} from '../organization-mailboxes/external-mail.js';
+import {
+  ExternalApprovalRequiredError,
+  ExternalSendLimitError,
   IdempotencyKeyInFlightError,
   MailboxIdempotencyKeyReusedError,
   MailboxSendLimitError,
@@ -41,6 +52,7 @@ import { domainUseRequestSchema, DomainUseConflictError } from './domain-uses.js
 import { HostnameRefusedError, isOpaqueId } from './hostnames.js';
 import type { CustomerDomains } from './index.js';
 import { SendingPausedError } from './sending-provider.js';
+import { ServiceJwtVerifier } from './service-jwt.js';
 import {
   BrandNameRefusedError,
   IdempotencyKeyReusedError,
@@ -60,6 +72,7 @@ type OrganizationMailboxes = Pick<
   | 'setOrganizationMailboxSendLimit'
   | 'listOrganizationMailboxMessages'
   | 'getOrganizationMailboxMessage'
+  | 'assertOrganizationMailbox'
 >;
 
 export type RouteHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => Promise<boolean>;
@@ -74,27 +87,49 @@ export function customerDomainRoutes(input: {
   mailboxes: OrganizationMailboxes;
   /** Shared send idempotency and hourly counts; per process when absent. */
   mailboxState?: MailboxStateStore;
+  /** `MAIL_PUBLIC_DELIVERY_CONFIGURED`: whether any mail may leave this server. */
+  publicDelivery?: boolean;
+  /** Verifies service tokens for bounce/complaint events; built from config when absent. */
+  feedbackVerifier?: Pick<ServiceJwtVerifier, 'verify'>;
   log?: (entry: Record<string, unknown>) => void;
 }): RouteHandler {
   const { customerDomains, mailboxes } = input;
   const { config } = customerDomains;
   const limits = config.organizationMailboxes;
   const maxSendsPerHour = limits?.maxSendsPerHour ?? 100;
+  const log = input.log ?? ((entry: Record<string, unknown>) => console.info(JSON.stringify(entry)));
+  const state = input.mailboxState ?? new MemoryMailboxStateStore();
+  const controls = new ExternalMailControls({ state, thresholds: limits?.feedbackThresholds ?? DEFAULT_FEEDBACK_THRESHOLDS });
+  const externalProducts = limits?.externalProducts ?? new Set<Product>();
   const sender = new OrganizationMailboxSender({
     client: mailboxes,
-    state: input.mailboxState ?? new MemoryMailboxStateStore(),
+    state,
+    controls,
+    log,
     limits: {
       sendsPerHour: limits?.sendsPerHour ?? 20,
       recipientsPerHour: limits?.recipientsPerHour ?? 200,
       maxRecipients: limits?.maxRecipients ?? 20,
       recipientScopes: limits?.recipientScopes ?? { town: 'organization', cast: 'organization', mail: 'organization' },
+      externalProducts,
+      externalRecipientsPerHour: limits?.externalRecipientsPerHour ?? 10,
+      organizationExternalRecipientsPerHour: limits?.organizationExternalRecipientsPerHour ?? 50,
     },
   });
+  const feedbackSecrets = config.mailFeedback?.webhookSecrets ?? [];
+  const feedbackVerifier = input.feedbackVerifier ?? (config.domainUsesJwt
+    ? new ServiceJwtVerifier({
+        issuer: config.domainUsesJwt.issuer,
+        jwksUrl: config.domainUsesJwt.jwksUrl,
+        audience: config.domainUsesJwt.audience,
+        scope: config.mailFeedback?.jwtScope ?? 'mail:feedback-events',
+        ...(config.mailFeedback?.jwtClientId ? { clientId: config.mailFeedback.jwtClientId } : {}),
+      })
+    : undefined);
   const checkedSendLimit = (value: number | undefined) => {
     if (value !== undefined && value > maxSendsPerHour) throw new SendLimitTooHighError(maxSendsPerHour);
     return value;
   };
-  const log = input.log ?? ((entry: Record<string, unknown>) => console.info(JSON.stringify(entry)));
   const processedEvents = new Map<string, number>();
 
   return async (request, response, url) => {
@@ -177,6 +212,38 @@ export function customerDomainRoutes(input: {
       processedEvents.set(event.id, now);
       if (!duplicate) customerDomains.systemMail.invalidate(event.data.hostname.toLowerCase());
       json(response, 202, { accepted: true, duplicate });
+      return true;
+    }
+
+    // Bounce and complaint events of outside mail, from the sending provider's
+    // event pipeline: signed like domain events, or a service token.
+    if (url.pathname === '/internal/mail-feedback-events' && request.method === 'POST') {
+      if (feedbackSecrets.length === 0 && !feedbackVerifier) {
+        json(response, 503, { error: 'service_not_configured', message: 'Mail feedback events are not configured' });
+        return true;
+      }
+      const raw = await readBody(request, 256 * 1024);
+      const signature = request.headers['visca-signature'];
+      const signed = feedbackSecrets.length > 0 && verifyDomainEventSignature(
+        typeof signature === 'string' ? signature : undefined, raw, feedbackSecrets);
+      if (!signed && !(feedbackVerifier && await feedbackVerifier.verify(bearerToken(request)))) {
+        json(response, 401, { error: 'invalid_signature' });
+        return true;
+      }
+      const body = feedbackEventsSchema.parse(parseJson(raw));
+      const result = await controls.ingest(body.events);
+      log({
+        level: 'info',
+        event: 'organization_mailbox.feedback_events',
+        received: body.events.length,
+        accepted: result.accepted,
+        duplicates: result.duplicates,
+        unmatched: result.unmatched,
+      });
+      for (const paused of result.paused) {
+        log({ level: 'warn', event: 'organization_mailbox.external_mail_auto_paused', ...paused });
+      }
+      json(response, 202, result);
       return true;
     }
 
@@ -267,10 +334,49 @@ export function customerDomainRoutes(input: {
         product,
         tenantId,
         organizationId,
+        mailboxId,
         messageId: result.messageId,
         externalRecipientCount: result.externalRecipientCount,
       });
       json(response, 202, result);
+      return true;
+    }
+    // Outside-mail kill switches. A mailbox scope reaches only the product's
+    // own mailboxes; the organization scope pauses every mailbox of it.
+    if (url.pathname === '/v1/organization-mailboxes/external-mail/pause' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = externalMailPauseSchema.parse(await readJson(request));
+      const scope = await pauseScope(product, body);
+      const pauses = await controls.pause(scope, product, body.reason);
+      log({ level: 'warn', event: 'organization_mailbox.external_mail_paused', product, ...scopeLog(body) });
+      json(response, 200, { scope: body.mailbox_id ? 'mailbox' : 'organization', paused: pauses.length > 0, pauses });
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/external-mail/resume' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = externalMailResumeSchema.parse(await readJson(request));
+      const scope = await pauseScope(product, body);
+      const pauses = await controls.resume(scope, product, body.clear_automatic);
+      log({
+        level: 'info', event: 'organization_mailbox.external_mail_resumed', product, ...scopeLog(body),
+        clearAutomatic: body.clear_automatic, stillPaused: pauses.length > 0,
+      });
+      json(response, 200, { scope: body.mailbox_id ? 'mailbox' : 'organization', paused: pauses.length > 0, pauses });
+      return true;
+    }
+    if (url.pathname === '/v1/organization-mailboxes/external-mail/status' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = externalMailStatusSchema.parse(await readJson(request));
+      const scope = await pauseScope(product, body);
+      const pauses = await controls.pauses(scope);
+      json(response, 200, {
+        external_enabled: (input.publicDelivery ?? false) && externalProducts.has(product),
+        organization: { paused: pauses.organization.length > 0, pauses: pauses.organization },
+        ...(pauses.mailbox ? { mailbox: { paused: pauses.mailbox.length > 0, pauses: pauses.mailbox } } : {}),
+      });
       return true;
     }
     if (url.pathname === '/v1/organization-mailboxes/send-limit' && request.method === 'POST') {
@@ -314,6 +420,16 @@ export function customerDomainRoutes(input: {
     return false;
   }
 
+  async function pauseScope(
+    product: Product,
+    body: { tenant_id: string; organization_id: string; mailbox_id?: string | undefined },
+  ): Promise<{ owner: { tenantId: string; organizationId: string }; mailboxId?: string }> {
+    const owner = { tenantId: body.tenant_id, organizationId: body.organization_id };
+    if (!body.mailbox_id) return { owner };
+    await mailboxes.assertOrganizationMailbox({ owner, mailboxId: body.mailbox_id, product });
+    return { owner, mailboxId: body.mailbox_id };
+  }
+
   function authorizeProduct(request: IncomingMessage, response: ServerResponse): Product | undefined {
     if (config.productServiceTokens.size === 0) {
       json(response, 503, { error: 'service_not_configured', message: 'Product authentication is not configured' });
@@ -342,6 +458,15 @@ export function customerDomainRoutes(input: {
     json(response, 401, { error: 'invalid_token', message: 'Valid bearer token required' });
     return false;
   }
+}
+
+function scopeLog(body: { tenant_id: string; organization_id: string; mailbox_id?: string | undefined }): Record<string, unknown> {
+  return {
+    scope: body.mailbox_id ? 'mailbox' : 'organization',
+    tenantId: body.tenant_id,
+    organizationId: body.organization_id,
+    ...(body.mailbox_id ? { mailboxId: body.mailbox_id } : {}),
+  };
 }
 
 function idempotencyKey(request: IncomingMessage): string | undefined {
@@ -392,6 +517,21 @@ function mapError(error: unknown): {
     return {
       status: 403, code: error.code, message: error.message,
       ...(error.recipients.length > 0 ? { extra: { recipients: error.recipients } } : {}),
+    };
+  }
+  if (error instanceof ExternalApprovalRequiredError) {
+    return {
+      status: 403, code: 'external_approval_required', message: error.message,
+      ...(error.recipients.length > 0 ? { extra: { recipients: error.recipients } } : {}),
+    };
+  }
+  if (error instanceof ExternalMailPausedError) {
+    return { status: 409, code: 'external_mail_paused', message: error.message, extra: { scope: error.scope, sources: error.sources } };
+  }
+  if (error instanceof ExternalSendLimitError) {
+    return {
+      status: 429, code: 'external_send_limit_reached', message: error.message,
+      retryAfterSeconds: error.retryAfterSeconds, extra: { scope: error.scope },
     };
   }
   if (error instanceof MessageNotFoundError) return { status: 404, code: 'message_not_found', message: error.message };

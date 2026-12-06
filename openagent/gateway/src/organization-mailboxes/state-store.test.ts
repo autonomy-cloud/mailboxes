@@ -73,6 +73,27 @@ describe.each(stores)('%s mailbox state store', (_name, make) => {
     expect(await state.takeHourly([{ key: 'messages', limit: 2, weight: 1 }])).toMatchObject({ ok: false });
     expect(await both(1)).toEqual({ ok: true });
   });
+
+  it('keeps flags per field until cleared', async () => {
+    const state = store();
+    await state.setFlag('pause:a', 'town', '{"reason":"x"}');
+    await state.setFlag('pause:a', 'feedback', '{}');
+    expect(await state.flags(['pause:a', 'pause:b'])).toEqual([{ town: '{"reason":"x"}', feedback: '{}' }, {}]);
+    await state.clearFlag('pause:a', 'town');
+    await state.clearFlag('pause:b', 'town');
+    expect(await state.flags(['pause:a'])).toEqual([{ feedback: '{}' }]);
+  });
+
+  it('remembers a value once and counts in windows', async () => {
+    const state = store();
+    expect(await state.remember('evt', 'v1', 60)).toBe(true);
+    expect(await state.remember('evt', 'v2', 60)).toBe(false);
+    expect(await state.recall('evt')).toBe('v1');
+    expect(await state.recall('other')).toBeUndefined();
+    expect(await state.countWindow('bounces', 86_400, 1)).toBe(1);
+    expect(await state.countWindow('bounces', 86_400, 2)).toBe(3);
+    expect(await state.countWindow('bounces', 3_600, 1)).toBe(1);
+  });
 });
 
 it('shares counts between two gateway replicas on one Valkey', async () => {

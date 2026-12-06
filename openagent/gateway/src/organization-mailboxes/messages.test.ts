@@ -21,6 +21,9 @@ function limits(sendsPerHour: number, overrides: Partial<SendLimits> = {}): Send
     recipientsPerHour: 1_000,
     maxRecipients: 20,
     recipientScopes: { town: 'organization', cast: 'organization', mail: 'organization' },
+    externalProducts: new Set(),
+    externalRecipientsPerHour: 10,
+    organizationExternalRecipientsPerHour: 50,
     ...overrides,
   };
 }
