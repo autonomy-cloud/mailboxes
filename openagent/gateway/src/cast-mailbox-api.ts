@@ -63,7 +63,7 @@ const mailboxSendContentShape = {
 function refineMailboxSendContent(
   value: {
     to: string[]; cc: string[]; bcc: string[]; text?: string | undefined; html?: string | undefined;
-    subject: string; messageId: string; inReplyTo?: string | undefined; references: string[];
+    subject: string; messageId?: string | undefined; inReplyTo?: string | undefined; references: string[];
   },
   context: z.core.$RefinementCtx,
 ): void {
@@ -94,12 +94,37 @@ export const castMailboxSendSchema = z.object({
 
 const organizationId = z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/u);
 
+const sendsPerHour = z.number().int().min(1).max(10_000);
+
 export const organizationMailboxEnsureSchema = z.object({
   tenant_id: organizationId,
   organization_id: organizationId,
   mailbox_id: immutableId,
   display_name: z.string().trim().min(1).max(256),
   aliases: z.array(emailAddress).max(64).default([]),
+  sends_per_hour: sendsPerHour.optional(),
+}).strict();
+
+export const organizationMailboxSendLimitSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  sends_per_hour: sendsPerHour,
+}).strict();
+
+export const organizationMailboxMessagesListSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  cursor: z.string().min(1).max(400).optional(),
+  limit: z.number().int().min(1).max(50).default(20),
+}).strict();
+
+export const organizationMailboxMessageGetSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId,
+  message_id: z.string().regex(/^[A-Za-z0-9_-]{1,255}$/u),
 }).strict();
 
 export const organizationMailboxRetireSchema = z.object({
@@ -108,11 +133,15 @@ export const organizationMailboxRetireSchema = z.object({
   mailbox_id: immutableId,
 }).strict();
 
+// An organization mailbox may leave out `from` (its own platform alias, or its
+// permanent address, with its display name) and `messageId` (generated).
 export const organizationMailboxSendSchema = z.object({
   tenant_id: organizationId,
   organization_id: organizationId,
   mailbox_id: immutableId,
   ...mailboxSendContentShape,
+  from: mailboxSendContentShape.from.optional(),
+  messageId: mailboxSendContentShape.messageId.optional(),
 }).strict().superRefine(refineMailboxSendContent);
 
 export const castCalendarEventSchema = z.object({

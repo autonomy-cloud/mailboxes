@@ -40,8 +40,11 @@ const config: GatewayConfig = {
     platformDomains: ['agents.visca.ai', 'visca.ai'],
     provider: { kind: 'disabled' },
     platformFromAddress: 'noreply@send.visca.ai',
-    platformFromName: 'Visca',
     systemMailLocalPart: 'noreply',
+    systemMailLinkHosts: { town: ['town.visca.ai'], cast: [], mail: [] },
+    systemMailBrandWords: ['visca'],
+    systemMailBrandNameOwners: new Set<string>(),
+    systemMailLimits: { perOwnerPerHour: 1000, perProductWithoutOwnerPerHour: 1000, perRecipientPerHour: 1000 },
   },
 };
 
@@ -779,6 +782,7 @@ describe('StalwartClient Cast-native provisioning', () => {
       .mockResolvedValueOnce(registryResponse('x:Domain/get', {
         list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme-default.agents.openagent.md' }],
       }))
+      .mockResolvedValueOnce(registryResponse('x:Account/query', { ids: [] }))
       .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['domain-x'] }))
       .mockResolvedValueOnce(registryResponse('x:Domain/get', {
         list: [{ id: 'domain-x', memberTenantId: 'tenant-2', name: 'agents.other.example' }],
@@ -788,6 +792,7 @@ describe('StalwartClient Cast-native provisioning', () => {
     await expect(client.ensureOrganizationMailbox({
       owner: { tenantId: 'default', organizationId: 'orgacme' },
       mailboxId: 'sales-1',
+      product: 'town',
       displayName: 'Sales',
       aliases: ['sales@agents.other.example'],
     }, async (domain) => {
@@ -796,7 +801,7 @@ describe('StalwartClient Cast-native provisioning', () => {
     })).rejects.toBeInstanceOf(MailboxAliasRefusedError);
     // Ownership is checked before activity, and nothing is written.
     expect(active).toEqual([]);
-    expect(fetchMock).toHaveBeenCalledTimes(7);
+    expect(fetchMock).toHaveBeenCalledTimes(8);
     expect(fetchMock.mock.calls.every((call) => !String(call[1]?.body).includes('x:Account/set'))).toBe(true);
   });
 
@@ -809,10 +814,11 @@ describe('StalwartClient Cast-native provisioning', () => {
       .mockResolvedValueOnce(registryResponse('x:Domain/get', {
         list: [{ id: 'domain-p', memberTenantId: 'tenant-1', name: 'org-orgacme-default.agents.openagent.md' }],
       }))
+      .mockResolvedValueOnce(registryResponse('x:Account/query', { ids: [] }))
       .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
     const client = new StalwartClient(config, fetchMock as unknown as typeof fetch);
     await expect(client.ensureOrganizationMailbox({
-      owner: { tenantId: 'default', organizationId: 'orgacme' }, mailboxId: 'sales-1', displayName: 'Sales', aliases: ['sales@agents.unclaimed.example'],
+      owner: { tenantId: 'default', organizationId: 'orgacme' }, mailboxId: 'sales-1', product: 'town', displayName: 'Sales', aliases: ['sales@agents.unclaimed.example'],
     }, async () => true)).rejects.toBeInstanceOf(MailboxAliasRefusedError);
     expect(fetchMock.mock.calls.every((call) => !String(call[1]?.body).includes('x:Domain/set'))).toBe(true);
   });

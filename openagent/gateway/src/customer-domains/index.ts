@@ -65,9 +65,11 @@ export function createCustomerDomains(input: {
     provider,
     settings: {
       platformFromAddress: config.platformFromAddress,
-      platformFromName: config.platformFromName,
       localPart: config.systemMailLocalPart,
-      platformLinkSuffixes: config.platformDomains,
+      productLinkHosts: config.systemMailLinkHosts,
+      limits: config.systemMailLimits,
+      brandWords: config.systemMailBrandWords,
+      brandNameOwners: config.systemMailBrandNameOwners,
     },
   });
 

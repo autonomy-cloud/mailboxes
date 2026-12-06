@@ -9,10 +9,12 @@
     "start": "node dist/server.js",
     "test": "vitest run src",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:cast-domains": "node scripts/cast-domain-e2e.mjs"
+    "test:cast-domains": "node scripts/cast-domain-e2e.mjs",
+    "test:organization-mailboxes-live": "vitest run src/organization-mailboxes/organization-mailboxes.live.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sesv2": "3.1171.0",
+    "ioredis": "^5.11.1",
     "zod": "^4.3.6"
   },
   "devDependencies": {

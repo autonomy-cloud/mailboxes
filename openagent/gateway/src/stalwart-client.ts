@@ -1,6 +1,19 @@
-import type { GatewayConfig } from './config.js';
+import type { GatewayConfig, RecipientScope } from './config.js';
 import type { Owner } from './customer-domains/hostnames.js';
 import { organizationTenantName } from './customer-domains/store.js';
+import type { Product } from './customer-domains/templates.js';
+import {
+  AliasTakenError,
+  decodeMailboxMarker,
+  encodeMailboxMarker,
+  MailboxDestroyedError,
+  MailboxNotFoundError,
+  MailboxOwnedElsewhereError,
+  RecipientLimitError,
+  RecipientOutsideScopeError,
+  SenderNotAllowedError,
+  type MailboxMarker,
+} from './organization-mailboxes/marker.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveTxt } from 'node:dns/promises';
 import {
@@ -91,6 +104,21 @@ export type CustomerSenderCheck = (
   tenantId: string,
 ) => Promise<boolean>;
 
+/** An organization mailbox's own platform alias (the first enabled one), else its permanent address. */
+function defaultSenderAddress(found: OrganizationMailboxRecord): string {
+  const domain = splitAddress(found.address)[1];
+  const alias = Object.values(asRecord(found.account.aliases))
+    .map(asRecord)
+    .find((entry) => entry.enabled === true && optionalId(entry.domainId) === found.domainId && typeof entry.name === 'string');
+  return alias ? `${String(alias.name).toLowerCase()}@${domain}` : found.address;
+}
+
+/** An organization mailbox send: `from` and `messageId` may be left to the gateway. */
+export type OrganizationMailboxSendContent = Omit<MailboxSendContent, 'from' | 'messageId'> & {
+  from?: MailboxSendContent['from'] | undefined;
+  messageId?: string | undefined;
+};
+
 /** The message part of a send request, without the owner's identifiers. */
 export type MailboxSendContent = Omit<CastMailboxSendInput, 'workspaceId' | 'agentId' | 'permanentAddress'>;
 
@@ -148,11 +176,171 @@ export class MailboxAliasRefusedError extends Error {}
 export type OrganizationMailboxEnsureInput = {
   owner: Owner;
   mailboxId: string;
+  product: Product;
   displayName: string;
   aliases: string[];
+  /** The mailbox's hourly send cap; kept from before when absent. */
+  sendsPerHour?: number;
 };
 
 export class InvalidMailboxOwnerError extends Error {}
+
+/** How an organization mailbox send is limited; see `sendOrganizationMailbox`. */
+export type OrganizationSendOptions = {
+  /** Whose mailboxes it may mail on this server; `organization` when absent. */
+  recipientScope?: RecipientScope;
+  maxRecipients?: number;
+  /** Runs after every sender and recipient check, before anything is uploaded or queued. */
+  beforeSubmit?: (marker: MailboxMarker, recipientCount: number) => Promise<void>;
+};
+
+/** One organization mailbox as a product names it. */
+export type OrganizationMailboxRef = { owner: Owner; mailboxId: string; product: Product };
+
+export type DestroyedOrganizationMailbox = { address: string; destroyed: boolean };
+
+type OrganizationMailboxRecord = {
+  tenantId: string;
+  domainId: string;
+  accountId: string;
+  account: Record<string, unknown>;
+  marker: MailboxMarker;
+  address: string;
+};
+
+export type OrganizationMailMessageSummary = {
+  id: string;
+  mailbox_id: string;
+  thread_id: string | null;
+  direction: 'inbound' | 'outbound';
+  from: string | null;
+  from_name: string | null;
+  to: string[];
+  cc: string[];
+  subject: string;
+  preview: string;
+  received_at: string | null;
+};
+
+export type OrganizationMailMessage = OrganizationMailMessageSummary & {
+  reply_to: string[];
+  text: string;
+  message_id: string | null;
+  in_reply_to: string | null;
+  references: string[];
+};
+
+export class MessageNotFoundError extends Error {
+  constructor() {
+    super('No such message in this mailbox');
+  }
+}
+
+export class InvalidMessageCursorError extends Error {
+  constructor() {
+    super('The cursor does not name a message of this mailbox');
+  }
+}
+
+const SUMMARY_PROPERTIES = ['id', 'threadId', 'mailboxIds', 'keywords', 'from', 'to', 'cc', 'subject', 'preview', 'receivedAt'] as const;
+const MESSAGE_PROPERTIES = [
+  ...SUMMARY_PROPERTIES, 'replyTo', 'messageId', 'inReplyTo', 'references', 'textBody', 'htmlBody', 'bodyValues',
+] as const;
+/** Larger bodies are cut; the API is for agents reading mail, not archiving it. */
+const MAX_TEXT_BODY_BYTES = 1024 * 1024;
+const OUTBOUND_ROLES = new Set(['drafts', 'sent']);
+
+/**
+ * Sent mail is the copy kept in Drafts or Sent of this account (this gateway
+ * imports outbound mail as a draft and submits it); everything else arrived.
+ */
+function messageDirection(email: Record<string, unknown>, roles: Map<string, string>): 'inbound' | 'outbound' {
+  if (asRecord(email.keywords).$draft === true) return 'outbound';
+  return Object.keys(asRecord(email.mailboxIds)).some((id) => OUTBOUND_ROLES.has(roles.get(id) ?? ''))
+    ? 'outbound'
+    : 'inbound';
+}
+
+function messageSummary(email: Record<string, unknown>, mailboxId: string, roles: Map<string, string>): OrganizationMailMessageSummary {
+  const from = Array.isArray(email.from) ? email.from.filter(isRecord)[0] : undefined;
+  return {
+    id: String(email.id),
+    mailbox_id: mailboxId,
+    thread_id: typeof email.threadId === 'string' ? email.threadId : null,
+    direction: messageDirection(email, roles),
+    from: typeof from?.email === 'string' ? from.email.toLowerCase() : null,
+    from_name: typeof from?.name === 'string' && from.name ? from.name : null,
+    to: addressList(email.to),
+    cc: addressList(email.cc),
+    subject: typeof email.subject === 'string' ? email.subject : '',
+    preview: typeof email.preview === 'string' ? email.preview : '',
+    received_at: typeof email.receivedAt === 'string' ? email.receivedAt : null,
+  };
+}
+
+function addressList(value: unknown): string[] {
+  return (Array.isArray(value) ? value : [])
+    .filter(isRecord)
+    .map((address) => address.email)
+    .filter((email): email is string => typeof email === 'string')
+    .map((email) => email.toLowerCase());
+}
+
+/** JMAP gives message ids without brackets; the header form is what a reply sends back. */
+function angleAddress(value: string | null): string | null {
+  return value === null ? null : `<${value}>`;
+}
+
+function firstString(value: unknown): string | null {
+  const first = Array.isArray(value) ? value[0] : value;
+  return typeof first === 'string' ? first : null;
+}
+
+/** The text parts in order; an HTML-only message is reduced to its text. */
+function messageText(email: Record<string, unknown>): string {
+  const values = asRecord(email.bodyValues);
+  const parts = (Array.isArray(email.textBody) ? email.textBody : []).filter(isRecord);
+  return parts.map((part) => {
+    const value = asRecord(values[String(part.partId)]).value;
+    if (typeof value !== 'string') return '';
+    return part.type === 'text/html' ? htmlToText(value) : value;
+  }).filter(Boolean).join('\n\n');
+}
+
+function htmlToText(html: string): string {
+  return html
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/giu, '')
+    .replace(/<br\s*\/?>|<\/(p|div|li|tr|h[1-6])>/giu, '\n')
+    .replace(/<[^>]+>/gu, '')
+    .replace(/&nbsp;/gu, ' ')
+    .replace(/&lt;/gu, '<')
+    .replace(/&gt;/gu, '>')
+    .replace(/&quot;/gu, '"')
+    .replace(/&#39;/gu, "'")
+    .replace(/&amp;/gu, '&')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+}
+
+export function encodeMessageCursor(id: string): string {
+  return Buffer.from(`m:${id}`, 'utf8').toString('base64url');
+}
+
+function decodeMessageCursor(cursor: string): string {
+  const decoded = /^[A-Za-z0-9_-]{1,400}$/u.test(cursor) ? Buffer.from(cursor, 'base64url').toString('utf8') : '';
+  if (!/^m:[A-Za-z0-9_-]{1,255}$/u.test(decoded)) throw new InvalidMessageCursorError();
+  return decoded.slice(2);
+}
+
+/** Zero quotas: the account holds nothing, receives nothing and sends nothing. */
+const TOMBSTONE_QUOTAS = {
+  maxDiskQuota: 1,
+  maxEmails: 0,
+  maxEmailSubmissions: 0,
+  maxCalendarEvents: 0,
+  maxContactCards: 0,
+  maxFiles: 0,
+};
 
 /**
  * Platform mail domain of one owner: `org-<organization>-<tenant>.<mail domain>`.
@@ -183,6 +371,7 @@ export class StalwartClient {
   readonly #inboundReplayCache = new Map<string, number>();
   readonly #inboundInFlight = new Map<string, Promise<InboundMailForwardResult>>();
   #customerSenderCheck: CustomerSenderCheck | undefined;
+  readonly #tenantIds = new Map<string, { id: string; expiresAt: number }>();
 
   constructor(
     config: GatewayConfig,
@@ -531,11 +720,21 @@ export class StalwartClient {
       accountId,
     );
     assertMemberTenant(account, tenantId, 'account');
-    const aliases = disableAliases(account.aliases);
-    const response = await this.#call(session.apiUrl, adminAccountId, 'x:Account/set', {
+    await this.#retireAccount(session.apiUrl, adminAccountId, accountId, account, description);
+    return { accountId, address, retired: true };
+  }
+
+  async #retireAccount(
+    apiUrl: string,
+    admin: string,
+    accountId: string,
+    account: Record<string, unknown>,
+    description: string,
+  ): Promise<void> {
+    const response = await this.#call(apiUrl, admin, 'x:Account/set', {
       update: {
         [accountId]: {
-          aliases,
+          aliases: disableAliases(account.aliases),
           description,
           quotas: {
             maxDiskQuota: 1,
@@ -549,32 +748,31 @@ export class StalwartClient {
       },
     });
     assertNoSetFailures(response, 'Stalwart account retirement');
-    await this.#invalidateCaches(session.apiUrl, adminAccountId);
-    return { accountId, address, retired: true };
+    await this.#invalidateCaches(apiUrl, admin);
   }
 
   /**
    * Organization-owned agent mailbox for any product. The permanent address is
-   * `mbx-<mailbox>@org-<organization>.<platform mail domain>` and never moves;
-   * aliases may use the organization's platform domain or a customer agent
-   * domain the organization owns here and that `aliasDomainActive` admits.
-   * Unlike the Cast path, this never creates a customer domain.
+   * `mbx-<mailbox>@org-<organization>-<tenant>.<platform mail domain>` and never
+   * moves; aliases may use the organization's platform domain or a customer
+   * agent domain the organization owns here and that `aliasDomainActive`
+   * admits. Unlike the Cast path, this never creates a customer domain.
+   *
+   * The mailbox is bound to the product that first ensures it (see
+   * `organization-mailboxes/marker.ts`); another product gets
+   * `MailboxOwnedElsewhereError`, and a destroyed one `MailboxDestroyedError`.
+   * Ensuring a retired mailbox again brings it back.
    */
   async ensureOrganizationMailbox(
     input: OrganizationMailboxEnsureInput,
     aliasDomainActive: (domain: string) => Promise<boolean>,
-  ): Promise<ProvisionedMailbox & { aliases: string[]; tenantId: string; created: boolean }> {
+  ): Promise<ProvisionedMailbox & { aliases: string[]; tenantId: string; created: boolean; sendsPerHour?: number }> {
     const address = organizationMailboxAddress(input.mailboxId, input.owner, this.#config.mailDomain);
     const [localPart, platformDomain] = splitAddress(address);
     const aliases = normalizeWorkspaceAliases(input.aliases, address);
     const session = await this.#session();
     const admin = primaryAccountId(session);
-    const tenant = await this.#ensureNamedTenant(
-      session.apiUrl,
-      admin,
-      organizationTenantName(input.owner),
-      `Visca organization ${input.owner.organizationId} in tenant ${input.owner.tenantId}`,
-    );
+    const tenant = await this.#ensureNamedTenant(session.apiUrl, admin, organizationTenantName(input.owner));
     const platform = await this.#ensureCastDomain(
       session.apiUrl,
       admin,
@@ -583,6 +781,16 @@ export class StalwartClient {
       input.owner.organizationId,
       `Visca organization ${input.owner.organizationId} in tenant ${input.owner.tenantId}`,
     );
+    // Ownership first: nothing is written for a mailbox this product does not hold.
+    const existingId = await this.#findAccount(session.apiUrl, admin, localPart, platform.id);
+    let existingMarker: MailboxMarker | undefined;
+    if (existingId) {
+      const existing = await this.#registryObject(session.apiUrl, admin, 'Account', existingId);
+      assertMemberTenant(existing, tenant.id, 'account');
+      existingMarker = decodeMailboxMarker(existing.description);
+      if (!existingMarker || existingMarker.product !== input.product) throw new MailboxOwnedElsewhereError();
+      if (existingMarker.state === 'destroyed') throw new MailboxDestroyedError();
+    }
     const aliasDomains = new Map<string, string>([[platformDomain, platform.id]]);
     for (const alias of aliases) {
       const aliasDomain = splitAddress(alias)[1];
@@ -601,13 +809,19 @@ export class StalwartClient {
       }
       aliasDomains.set(aliasDomain, domainId);
     }
+    const sendsPerHour = input.sendsPerHour ?? existingMarker?.sendsPerHour;
     const mailbox = await this.#ensureCastAccount(
       session.apiUrl,
       admin,
       localPart,
       platform.id,
       tenant.id,
-      input.displayName,
+      encodeMailboxMarker({
+        product: input.product,
+        state: 'active',
+        displayName: input.displayName,
+        ...(sendsPerHour === undefined ? {} : { sendsPerHour }),
+      }),
       aliases,
       address,
       aliasDomains,
@@ -619,28 +833,266 @@ export class StalwartClient {
       aliases,
       created: mailbox.created,
       tenantId: tenant.id,
+      ...(sendsPerHour === undefined ? {} : { sendsPerHour }),
     };
   }
 
-  async retireOrganizationMailbox(input: { owner: Owner; mailboxId: string }): Promise<RetiredCastMailbox> {
-    const address = organizationMailboxAddress(input.mailboxId, input.owner, this.#config.mailDomain);
-    return this.#retireMailbox(
-      organizationTenantName(input.owner),
-      address,
-      `Retired organization mailbox ${input.mailboxId}`,
-    );
+  /** Keeps the mail, turns aliases off and refuses new mail. Missing or destroyed: `retired: false`. */
+  async retireOrganizationMailbox(input: OrganizationMailboxRef): Promise<RetiredCastMailbox> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#organizationMailbox(session.apiUrl, admin, input);
+    if (!found || found.marker.state === 'destroyed') return { address: found?.address ?? this.#organizationAddress(input), retired: false };
+    await this.#retireAccount(session.apiUrl, admin, found.accountId, found.account, encodeMailboxMarker({
+      ...found.marker,
+      state: 'retired',
+    }));
+    return { accountId: found.accountId, address: found.address, retired: true };
   }
 
+  /**
+   * Deletes the account and all its mail, then leaves a tombstone: an empty
+   * account at the same permanent address, with no aliases and zero quotas,
+   * so the address is never given to another mailbox and refuses mail.
+   * Aliases are freed. Repeating it succeeds; a mailbox that never existed
+   * answers `destroyed: false` and leaves nothing behind.
+   */
+  async destroyOrganizationMailbox(input: OrganizationMailboxRef): Promise<DestroyedOrganizationMailbox> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const { address, tenantId, domainId, found } = await this.#locateOrganizationMailbox(session.apiUrl, admin, input);
+    if (!tenantId || !domainId) return { address, destroyed: false };
+    const [localPart] = splitAddress(address);
+    if (found?.marker.state === 'destroyed') return { address, destroyed: true };
+    // A mailbox that never existed leaves nothing behind: a placeholder would
+    // hold the id for this product only and refuse it to every other one.
+    if (!found) return { address, destroyed: false };
+    const removed = await this.#call(session.apiUrl, admin, 'x:Account/set', { destroy: [found.accountId] });
+    assertNoSetFailures(removed, 'Organization mailbox removal');
+    const tombstone = await this.#call(session.apiUrl, admin, 'x:Account/set', {
+      create: {
+        tombstone: {
+          '@type': 'User',
+          name: localPart,
+          domainId,
+          memberTenantId: tenantId,
+          credentials: {},
+          encryptionAtRest: { '@type': 'Disabled' },
+          permissions: { '@type': 'Inherit' },
+          roles: { '@type': 'User' },
+          aliases: {},
+          quotas: TOMBSTONE_QUOTAS,
+          locale: 'en_US',
+          description: encodeMailboxMarker({
+            product: input.product,
+            state: 'destroyed',
+            displayName: found.marker.displayName,
+          }),
+        },
+      },
+    });
+    if (Object.keys(setFailures(tombstone)).length > 0) {
+      // A concurrent destroy may have written it first.
+      const raced = await this.#organizationMailbox(session.apiUrl, admin, input);
+      if (raced?.marker.state !== 'destroyed') assertNoSetFailures(tombstone, 'Organization mailbox tombstone');
+    }
+    await this.#invalidateCaches(session.apiUrl, admin);
+    return { address, destroyed: true };
+  }
+
+  /**
+   * `beforeSubmit` runs once the mailbox is known to be the caller's and
+   * active, before anything is uploaded or queued (the hourly limit).
+   */
   async sendOrganizationMailbox(
-    input: MailboxSendContent & { owner: Owner; mailboxId: string },
+    input: OrganizationMailboxSendContent & OrganizationMailboxRef,
+    options: OrganizationSendOptions = {},
   ): Promise<SentCastMailboxMessage> {
-    const { owner, mailboxId, ...content } = input;
+    const { owner, mailboxId, product, from, messageId, ...content } = input;
+    const session = await this.#session();
+    const found = await this.#organizationMailbox(session.apiUrl, primaryAccountId(session), { owner, mailboxId, product });
+    if (!found || found.marker.state !== 'active') throw new MailboxNotFoundError();
+    const sender = from ?? {
+      address: defaultSenderAddress(found),
+      ...(found.marker.displayName ? { name: found.marker.displayName } : {}),
+    };
     return this.#sendFromMailbox({
       tenantName: organizationTenantName(owner),
-      canonicalAddress: organizationMailboxAddress(mailboxId, owner, this.#config.mailDomain),
+      canonicalAddress: found.address,
       owner: 'Organization',
       mailbox: 'organization mailbox',
-    }, content);
+    }, {
+      ...content,
+      from: sender,
+      messageId: messageId ?? `<${randomUUID()}@${splitAddress(sender.address)[1]}>`,
+    }, {
+      localRecipientsInTenant: (options.recipientScope ?? 'organization') === 'organization',
+      ...(options.maxRecipients === undefined ? {} : { maxRecipients: options.maxRecipients }),
+      ...(options.beforeSubmit ? { beforeSubmit: (count: number) => options.beforeSubmit!(found.marker, count) } : {}),
+    });
+  }
+
+  /** Sets the mailbox's own hourly send cap, kept on its marker. */
+  async setOrganizationMailboxSendLimit(input: OrganizationMailboxRef & { sendsPerHour: number }): Promise<{ address: string; sendsPerHour: number }> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#organizationMailbox(session.apiUrl, admin, input);
+    if (!found || found.marker.state === 'destroyed') throw new MailboxNotFoundError();
+    const response = await this.#call(session.apiUrl, admin, 'x:Account/set', {
+      update: { [found.accountId]: { description: encodeMailboxMarker({ ...found.marker, sendsPerHour: input.sendsPerHour }) } },
+    });
+    assertNoSetFailures(response, 'Organization mailbox send limit');
+    return { address: found.address, sendsPerHour: input.sendsPerHour };
+  }
+
+  /**
+   * One page of the mailbox's messages, newest first. The cursor names the
+   * last message of the previous page, so mail that arrives meanwhile does
+   * not shift the next page. Every message is from this one account: the
+   * query runs in it and nowhere else.
+   */
+  async listOrganizationMailboxMessages(
+    input: OrganizationMailboxRef & { cursor?: string; limit: number },
+  ): Promise<{ messages: OrganizationMailMessageSummary[]; next_cursor: string | null }> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#readableOrganizationMailbox(session.apiUrl, admin, input);
+    const anchor = input.cursor === undefined ? undefined : decodeMessageCursor(input.cursor);
+    let query: Record<string, unknown>;
+    try {
+      query = await this.#standardCall(session.apiUrl, admin, found.accountId, 'Email/query', {
+        sort: [{ property: 'receivedAt', isAscending: false }],
+        collapseThreads: false,
+        limit: input.limit + 1,
+        ...(anchor ? { anchor, anchorOffset: 1 } : { position: 0 }),
+      }, [MAIL_CAPABILITY]);
+    } catch (error) {
+      if (anchor && error instanceof Error && error.message.includes('anchorNotFound')) throw new InvalidMessageCursorError();
+      throw error;
+    }
+    const ids = stringIds(query.ids);
+    const pageIds = ids.slice(0, input.limit);
+    if (pageIds.length === 0) return { messages: [], next_cursor: null };
+    const roles = await this.#mailboxRoles(session.apiUrl, admin, found.accountId);
+    const emails = await this.#emails(session.apiUrl, admin, found.accountId, pageIds, SUMMARY_PROPERTIES, false);
+    const byId = new Map(emails.map((email) => [String(email.id), email]));
+    const messages = pageIds
+      .map((id) => byId.get(id))
+      .filter((email): email is Record<string, unknown> => email !== undefined)
+      .map((email) => messageSummary(email, input.mailboxId, roles));
+    const last = pageIds.at(-1);
+    return { messages, next_cursor: ids.length > input.limit && last ? encodeMessageCursor(last) : null };
+  }
+
+  /** One message with its plain-text body and threading headers. */
+  async getOrganizationMailboxMessage(
+    input: OrganizationMailboxRef & { messageId: string },
+  ): Promise<OrganizationMailMessage> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const found = await this.#readableOrganizationMailbox(session.apiUrl, admin, input);
+    const [email] = await this.#emails(session.apiUrl, admin, found.accountId, [input.messageId], MESSAGE_PROPERTIES, true);
+    if (!email) throw new MessageNotFoundError();
+    const roles = await this.#mailboxRoles(session.apiUrl, admin, found.accountId);
+    return {
+      ...messageSummary(email, input.mailboxId, roles),
+      reply_to: addressList(email.replyTo),
+      text: messageText(email),
+      message_id: angleAddress(firstString(email.messageId)),
+      in_reply_to: angleAddress(firstString(email.inReplyTo)),
+      references: (Array.isArray(email.references) ? email.references : [])
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => `<${value}>`),
+    };
+  }
+
+  async #readableOrganizationMailbox(apiUrl: string, admin: string, input: OrganizationMailboxRef): Promise<OrganizationMailboxRecord> {
+    const found = await this.#organizationMailbox(apiUrl, admin, input);
+    // A retired mailbox keeps its mail and stays readable; a destroyed one has none.
+    if (!found || found.marker.state === 'destroyed') throw new MailboxNotFoundError();
+    return found;
+  }
+
+  async #mailboxRoles(apiUrl: string, admin: string, accountId: string): Promise<Map<string, string>> {
+    const response = await this.#standardCall(apiUrl, admin, accountId, 'Mailbox/get', { properties: ['id', 'role'] }, [MAIL_CAPABILITY]);
+    const roles = new Map<string, string>();
+    for (const mailbox of (Array.isArray(response.list) ? response.list : []).filter(isRecord)) {
+      if (typeof mailbox.id === 'string' && typeof mailbox.role === 'string') roles.set(mailbox.id, mailbox.role);
+    }
+    return roles;
+  }
+
+  async #emails(
+    apiUrl: string,
+    admin: string,
+    accountId: string,
+    ids: string[],
+    properties: readonly string[],
+    withBody: boolean,
+  ): Promise<Record<string, unknown>[]> {
+    const response = await this.#standardCall(apiUrl, admin, accountId, 'Email/get', {
+      ids,
+      properties,
+      ...(withBody ? { fetchTextBodyValues: true, maxBodyValueBytes: MAX_TEXT_BODY_BYTES } : {}),
+    }, [MAIL_CAPABILITY]);
+    return (Array.isArray(response.list) ? response.list : []).filter(isRecord);
+  }
+
+  #organizationAddress(input: { owner: Owner; mailboxId: string }): string {
+    return organizationMailboxAddress(input.mailboxId, input.owner, this.#config.mailDomain);
+  }
+
+  /**
+   * The caller's own organization mailbox, in any state, or undefined when
+   * its organization, domain or account does not exist. A mailbox of another
+   * product, or an account this service did not mark, is `MailboxNotFoundError`:
+   * a product never learns about mailboxes it does not hold.
+   */
+  async #organizationMailbox(
+    apiUrl: string,
+    admin: string,
+    input: OrganizationMailboxRef,
+  ): Promise<OrganizationMailboxRecord | undefined> {
+    return (await this.#locateOrganizationMailbox(apiUrl, admin, input)).found;
+  }
+
+  async #locateOrganizationMailbox(
+    apiUrl: string,
+    admin: string,
+    input: OrganizationMailboxRef,
+  ): Promise<{ address: string; tenantId?: string; domainId?: string; found?: OrganizationMailboxRecord }> {
+    const address = this.#organizationAddress(input);
+    const [localPart, domain] = splitAddress(address);
+    const tenantId = await this.#cachedTenant(apiUrl, admin, organizationTenantName(input.owner));
+    if (!tenantId) return { address };
+    const domainId = await this.#findDomain(apiUrl, admin, domain);
+    if (!domainId) return { address, tenantId };
+    await this.#assertObjectTenant(apiUrl, admin, 'Domain', domainId, tenantId);
+    const accountId = await this.#findAccount(apiUrl, admin, localPart, domainId);
+    if (!accountId) return { address, tenantId, domainId };
+    const account = await this.#registryObject(apiUrl, admin, 'Account', accountId);
+    assertMemberTenant(account, tenantId, 'account');
+    const marker = decodeMailboxMarker(account.description);
+    if (!marker || marker.product !== input.product) throw new MailboxNotFoundError();
+    return { address, tenantId, domainId, found: { tenantId, domainId, accountId, account, marker, address } };
+  }
+
+  /**
+   * Tenant lookups scan the whole tenant inventory, and organization mailbox
+   * reads (polled by products) would repeat that scan on every call. A found
+   * tenant's id never changes (this service never deletes tenants), so a hit
+   * is kept for a minute; a miss is never kept.
+   */
+  async #cachedTenant(apiUrl: string, admin: string, name: string): Promise<string | undefined> {
+    const now = Date.now();
+    const cached = this.#tenantIds.get(name);
+    if (cached && cached.expiresAt > now) return cached.id;
+    const id = await this.#findTenant(apiUrl, admin, name);
+    if (id) {
+      if (this.#tenantIds.size > 10_000) this.#tenantIds.clear();
+      this.#tenantIds.set(name, { id, expiresAt: now + 60_000 });
+    }
+    return id;
   }
 
   async sendCastMailbox(input: CastMailboxSendInput): Promise<SentCastMailboxMessage> {
@@ -663,6 +1115,13 @@ export class StalwartClient {
   async #sendFromMailbox(
     scope: { tenantName: string; canonicalAddress: string; owner: string; mailbox: string },
     input: MailboxSendContent,
+    checks: {
+      /** Local recipients must be addresses of the sender's own tenant (organization). */
+      localRecipientsInTenant?: boolean;
+      maxRecipients?: number;
+      /** Runs after every sender and recipient check, before anything is uploaded or queued. */
+      beforeSubmit?: (recipientCount: number) => Promise<void>;
+    } = {},
   ): Promise<SentCastMailboxMessage> {
     const { canonicalAddress } = scope;
     const from = input.from.address.toLowerCase();
@@ -704,7 +1163,7 @@ export class StalwartClient {
     }
     const allowedSenders = accountAddresses(account, canonicalAddress, domain, aliasDomains);
     if (!allowedSenders.has(from)) {
-      throw new Error(`Sender ${input.from.address} is not an enabled alias of this ${scope.mailbox}`);
+      throw new SenderNotAllowedError();
     }
 
     // Decide every external envelope recipient before uploading or queueing mail.
@@ -712,13 +1171,21 @@ export class StalwartClient {
     const recipients = [
       ...new Set([...input.to, ...input.cc, ...input.bcc].map((email) => email.toLowerCase())),
     ];
+    if (checks.maxRecipients !== undefined && recipients.length > checks.maxRecipients) {
+      throw new RecipientLimitError(checks.maxRecipients);
+    }
     const localDomains = new Map<string, boolean>();
     const externalRecipients: string[] = [];
     for (const recipient of recipients) {
       const recipientDomain = splitAddress(recipient)[1];
       let local = localDomains.get(recipientDomain);
       if (local === undefined) {
-        local = Boolean(await this.#findDomain(session.apiUrl, adminAccountId, recipientDomain));
+        const recipientDomainId = await this.#findDomain(session.apiUrl, adminAccountId, recipientDomain);
+        local = Boolean(recipientDomainId);
+        if (recipientDomainId && checks.localRecipientsInTenant) {
+          const owned = await this.#registryObject(session.apiUrl, adminAccountId, 'Domain', recipientDomainId);
+          if (optionalId(owned.memberTenantId) !== tenantId) throw new RecipientOutsideScopeError();
+        }
         localDomains.set(recipientDomain, local);
       }
       if (local) continue;
@@ -776,6 +1243,7 @@ export class StalwartClient {
       .find((entry) => typeof entry.email === 'string' && entry.email.toLowerCase() === from);
     if (!identity) throw new Error(`Stalwart has no enabled sending identity for ${from}`);
     const identityId = requiredId(identity.id, 'sending identity id');
+    await checks.beforeSubmit?.(recipients.length);
 
     const draftsMailboxId = await this.#draftsMailboxId(session.apiUrl, adminAccountId, accountId);
     const rawMessage = buildRfc5322Message(input, domain);
@@ -1319,7 +1787,6 @@ export class StalwartClient {
     apiUrl: string,
     accountId: string,
     name: string,
-    description?: string,
   ): Promise<{ id: string; created: boolean }> {
     const existingId = await this.#findTenant(apiUrl, accountId, name);
     if (existingId) return { id: existingId, created: false };
@@ -1327,8 +1794,8 @@ export class StalwartClient {
     const response = await this.#call(apiUrl, accountId, 'x:Tenant/set', {
       create: {
         workspace: {
+          // The registry's Tenant has no description property; sending one fails the create.
           name,
-          ...(description ? { description } : {}),
           roles: { '@type': 'Default' },
           permissions: { '@type': 'Inherit' },
           quotas: {},
@@ -1425,6 +1892,7 @@ export class StalwartClient {
           },
         },
       });
+      assertNoAliasConflict(response, existingId);
       assertNoSetFailures(response, 'Stalwart account update');
       return { id: existingId, created: false };
     }
@@ -1462,6 +1930,7 @@ export class StalwartClient {
           canonicalAddress,
           aliasDomains,
         );
+      assertNoAliasConflict(response);
       // Never report success for an account created without its reserved aliases.
       throw new Error(`Stalwart account creation failed: ${JSON.stringify(failure)}`);
     }
@@ -1764,6 +2233,21 @@ function setFailures(response: Record<string, unknown>): Record<string, unknown>
     ...asRecord(response.notUpdated),
     ...asRecord(response.notDestroyed),
   };
+}
+
+/**
+ * An alias (or the address itself) that is already another account's address
+ * comes back as a primary-key violation naming that account.
+ */
+function assertNoAliasConflict(response: Record<string, unknown>, ownAccountId?: string): void {
+  for (const failure of Object.values(setFailures(response))) {
+    const error = asRecord(failure);
+    if (error.type !== 'primaryKeyViolation') continue;
+    // `objectId` is `{ object, id }` in this registry version; older ones sent a bare id.
+    const existing = optionalId(asRecord(error.objectId).id) ?? optionalId(error.objectId) ??
+      optionalId(error.existingId);
+    if (existing === undefined || existing !== ownAccountId) throw new AliasTakenError();
+  }
 }
 
 function assertNoSetFailures(response: Record<string, unknown>, operation: string): void {

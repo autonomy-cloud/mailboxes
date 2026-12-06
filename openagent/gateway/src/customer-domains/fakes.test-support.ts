@@ -174,15 +174,22 @@ export class FakeResolver implements HostnameResolver {
   failing = false;
   invalidated: string[] = [];
 
-  activate(hostname: string, organizationId: string, purpose: string, tenantId = 'default'): void {
+  activate(
+    hostname: string,
+    organizationId: string,
+    purpose: string,
+    tenantId = 'default',
+    extra: Partial<ResolvedHostname> = {},
+  ): void {
     this.entries.set(hostname, {
       hostname,
       tenant_id: tenantId,
       organization_id: organizationId,
-      product: 'mail',
+      product: purpose === 'web' ? 'town' : 'mail',
       purpose,
       kind: 'custom',
       status: 'active',
+      ...extra,
     });
   }
 

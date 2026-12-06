@@ -26,17 +26,66 @@ keeps signing agent mail itself.
 
 Deliverability: DKIM `d=send.<domain>` (strict alignment), envelope sender
 `bounce.send.<domain>` (SPF, relaxed alignment), DMARC on the sending host, a
-template-only content model (products cannot send free-form mail as a customer
-domain), and links limited to Visca hosts and the organization's own active
-hostnames.
+template-only content model (products cannot send free-form mail, as a customer
+domain or as the platform), and links limited to the product's own hosts and the
+organization's own active web hostnames.
 
 Fallback: whenever an organization's sending host is not provisioned here, not
 `active` at the domain service for that same organization, or not fully
 verified by SES (identity, DKIM and MAIL FROM all `SUCCESS`), mail goes from the
 platform sender `SYSTEM_MAIL_PLATFORM_FROM`. A lookup failure also falls back;
 it can delay branding, never spoof. An organization that SES paused for
-reputation is refused (`409 organization_sending_paused`), never moved onto the
-platform's reputation.
+reputation gets no system mail at all (`409 organization_sending_paused`),
+whichever sender would have been used: it is never moved onto the platform's
+reputation. The pause is checked first for every request that names an owner,
+and a failed check refuses the send.
+
+## Abuse limits
+
+- **Sender name.** The platform sender always carries the product's name
+  (`Town`, `Cast`, `Visca`); `sender_name` is used only on the organization's
+  own verified `send.<domain>`. The answer's `sender.name` says which was used.
+- **Text variables** are plain, one line (except `message_preview`) and
+  length-capped (names 64, titles 128, notes 160, summaries 200, preview 500).
+  All refuse markup (`<`, `>`) and control, zero-width or direction-changing
+  characters (`400 invalid_request`).
+  - *Names* (people, teams, organizations, titles, `sender_name`) allow a dotted
+    word (`Acme.io`, `Studio 2.0`) but refuse what makes a working link or
+    address: a scheme, `www.`, `@`, `/ \ ? # % =`, or a word over 32 characters
+    (`paypal.com/login`, `a@b.co`).
+    Fullwidth and look-alike dots, slashes, colons and at signs count as
+    their ASCII forms. In HTML a zero-width space follows each
+    dot inside a word, so clients do not link `Acme.io`; names are never links.
+  - *Free text* (`invitee_note`, `summary`, `message_preview`, `starts`) also
+    refuses any dotted name ending in letters (`acme.io`).
+  - Addresses are only accepted in typed fields (`requester_email`, `reply_to`).
+- **Brand words.** No caller-written name or text (`sender_name`, names,
+  titles, notes, summaries, previews) may use a word from
+  `SYSTEM_MAIL_BRAND_WORDS` (default `visca`) unless the owner is listed in
+  `SYSTEM_MAIL_BRAND_NAME_OWNERS` (the platform's own organizations). The match
+  is on the word, after folding case, accents, width, Cyrillic/Greek look-alikes
+  and digit swaps (`VISCA`, `Vísca`, `V1SCA`, `ViscaSupport`, `visca-billing`), not
+  on letters inside another word (`Viscacha`, `Viscardi`). Refused with
+  `422 brand_name_not_allowed`; the message names the field. Retrying cannot
+  help: the person must choose another name.
+- **Links** (URL variables only, https, no credentials, and no whitespace,
+  controls, quotes, `<`, `>`, `\` or `{}|^`): the parsed URL's `href` is what is
+  checked and what goes into `href`, the text part and `List-Unsubscribe`, never
+  the raw input. A link may point to an exact host from
+  `SYSTEM_MAIL_LINK_HOSTS` for the calling product, or a hostname the domain
+  service resolves as `purpose: web`, `status: active`, for the same tenant,
+  organization and product. On the platform sender only the owner's
+  `kind: platform` hostnames (`<label>.town.visca.ai`) qualify; the owner's custom
+  hostnames need the owner's own sending host. Anything else is
+  `422 link_not_allowed`.
+- **Rate limits** per hour, per gateway replica: per owner across products, per
+  product for mail without an owner, and per recipient address across everything.
+  Over budget is `429 rate_limited` with `Retry-After`; refused sends spend nothing.
+  With two replicas the effective limit is up to twice the setting.
+- **Per replica.** Rate-limit counts and `Idempotency-Key` answers live in each
+  gateway process. Follow-up: keep both in the cluster's shared Valkey
+  (`INCR` + `EXPIRE` per bucket; `SET NX` with a 24-hour expiry per key) so
+  every replica shares them.
 
 ## Records
 
@@ -98,14 +147,43 @@ also fixes which product is calling):
 
 ```http
 POST /v1/system-mail/send
-{ "tenant_id": "default", "organization_id": "org_…", "template": "sign_in_code" | "invitation" | "email_verification" | "password_reset",
-  "to": "person@example.com", "variables": {…}, "sender_name"?: "Acme", "sender_hostname"?: "send.acme.com" }
-→ 202 { "message_id": "…", "sender": { "address": "noreply@send.acme.com", "kind": "custom", "hostname": "send.acme.com" } }
+Idempotency-Key: <optional, 1-128 visible ASCII>
+{ "tenant_id": "default", "organization_id": "org_…", "template": "<see below>",
+  "to": "person@example.com", "variables": {…}, "sender_name"?: "Acme", "sender_hostname"?: "send.acme.com",
+  "reply_to"?: "inviter@example.com" }
+→ 202 { "message_id": "…", "sender": { "address": "noreply@send.acme.com", "name": "Acme", "kind": "custom", "hostname": "send.acme.com" } }
+→ 409 organization_sending_paused | 422 link_not_allowed | brand_name_not_allowed | owner_incomplete | idempotency_key_reused | 429 rate_limited
 
 POST /v1/organization-mailboxes/ensure  {tenant_id, organization_id, mailbox_id, display_name, aliases[]}
 POST /v1/organization-mailboxes/retire  {tenant_id, organization_id, mailbox_id}
+POST /v1/organization-mailboxes/destroy {tenant_id, organization_id, mailbox_id}
 POST /v1/organization-mailboxes/send    {tenant_id, organization_id, mailbox_id, from, to, cc, bcc, subject, text|html, messageId, …}
 ```
+
+Organization mailboxes are bound to the product that created them; the full
+contract, errors and destroy semantics are in `ORGANIZATION-MAILBOXES.md`.
+
+Templates and their variables (`templates.ts`; all URL variables https):
+
+| Template | Variables |
+|---|---|
+| `sign_in_code` | `code`, `expires_in_minutes` |
+| `invitation` | `inviter_name`, `organization_name`, `accept_url`, `reminder?` (subject "Reminder: "), `invitee_note?` |
+| `email_verification` / `password_reset` | `verify_url` / `reset_url` |
+| `agent_invitation` | `inviter_name`, `organization_name`, `accept_url`, `sdk_guide_url` |
+| `colleague_joined` | `colleague_name`, `organization_name`, `signup_url` |
+| `referral_invitation` | `inviter_name`, `signup_url` |
+| `conversation_invitation` | `inviter_name`, `conversation_name?` (absent: direct message), `message_preview?` (multi-line), `open_url` |
+| `call_invitation` | `inviter_name`, `call_title`, `join_url` |
+| `calendar_reminder` | `event_title`, `starts` |
+| `notification_digest` | `count`, `items[≤20] {actor_name, summary, url}`, `more_count`, `unsubscribe_url` (also sent as `List-Unsubscribe`) |
+| `account_merge_code` | `code`, `requester_email` |
+| `agent_setup_link` / `continue_on_desktop` | `setup_url` / `continue_url` |
+
+`Idempotency-Key`: the first answer for (product, key) is given again for 24
+hours and concurrent repeats wait for it; another body with the same key is
+`422`; a failed send frees the key. It is kept in the gateway process, so a
+retry that reaches another replica can still send twice.
 
 `tenant_id` and `organization_id` come together or not at all: system mail
 without either uses the platform sender; half an owner is 422 `owner_incomplete`.
@@ -134,9 +212,20 @@ active and verified by SES; every other external-mail rule is unchanged.
 | `DOMAIN_USES_TOKEN` | unset | shared bearer alternative; with neither set the records provider answers 503 |
 | `DOMAIN_EVENTS_WEBHOOK_SECRET` | unset (503) | contract event signing secret(s), comma-separated; any one verifies, so a rotation adds the new secret here first |
 | `PRODUCT_SERVICE_TOKENS` | empty (503) | `town=<token> cast=<token>`, each ≥ 32 chars |
+| `MAILBOX_STATE_REDIS_URL` | unset (per process) | Valkey for organization-mailbox send idempotency and hourly limits, shared by replicas |
+| `MAILBOX_STATE_KEY_PREFIX` | `mail-gateway:` | key prefix in that Valkey |
+| `ORGANIZATION_MAILBOX_SENDS_PER_HOUR` | `20` | hourly send limit of a mailbox without its own |
+| `ORGANIZATION_MAILBOX_MAX_SENDS_PER_HOUR` | `100` | highest hourly send limit a product may set |
+| `ORGANIZATION_MAILBOX_RECIPIENTS_PER_HOUR` | `200` | recipients one mailbox may reach per hour |
+| `ORGANIZATION_MAILBOX_MAX_RECIPIENTS` | `20` | recipients per message |
+| `ORGANIZATION_MAILBOX_RECIPIENT_SCOPES` | every product `organization` | `<product>=organization\|server`: whose mailboxes on this server a product's mailboxes may mail |
 | `SYSTEM_MAIL_PROVIDER` | `disabled` | `ses` needs `SES_REGION`, `SES_ACCOUNT_ID`, `SES_CONFIGURATION_SET` |
 | `SES_TENANT_PREFIX` | `visca-org-` | SES tenant per organization |
-| `SYSTEM_MAIL_PLATFORM_FROM` / `_FROM_NAME` | `noreply@send.visca.ai` / `Visca` | fallback sender; must be under `PLATFORM_DOMAINS` |
+| `SYSTEM_MAIL_PLATFORM_FROM` | `noreply@send.visca.ai` | fallback sender; must be under `PLATFORM_DOMAINS`; its display name is always the product's |
+| `SYSTEM_MAIL_LINK_HOSTS` | `town=town.visca.ai,town-gateway.visca.ai cast=cast.latticeruntime.com` | exact link hosts per product; Stage: `town=town.stage.visca.ai,town-gateway.stage.visca.ai cast=workspace.stage.latticeruntime.com` |
+| `SYSTEM_MAIL_BRAND_WORDS` | `visca` | words callers may not use in names or text |
+| `SYSTEM_MAIL_BRAND_NAME_OWNERS` | empty | `<tenant_id>:<organization_id>` pairs (Visca's own organizations) allowed to use them |
+| `SYSTEM_MAIL_LIMIT_PER_ORGANIZATION` / `_PER_PRODUCT_WITHOUT_ORGANIZATION` / `_PER_RECIPIENT` | `500` / `2000` / `20` | per hour, per replica |
 | `SYSTEM_MAIL_LOCAL_PART` | `noreply` | customer sender local part |
 | `MAIL_DKIM_SELECTOR_PREFIX` / `MAIL_FROM_LABEL` | `visca` / `bounce` | |
 | `MAIL_DMARC_REPORT_ADDRESS` | unset | adds `rua=mailto:` |

@@ -153,6 +153,41 @@ describe('customer domain configuration', () => {
   });
 });
 
+describe('system mail links and limits', () => {
+  it('defaults to exact product hosts and hourly limits', () => {
+    const config = loadConfig(castNativeEnvironment).customerDomains;
+    expect(config.systemMailLinkHosts).toEqual({
+      town: ['town.visca.ai', 'town-gateway.visca.ai'], cast: ['cast.latticeruntime.com'], mail: [],
+    });
+    expect(config.systemMailLimits).toEqual({ perOwnerPerHour: 500, perProductWithoutOwnerPerHour: 2000, perRecipientPerHour: 20 });
+  });
+
+  it('reads exact hosts per product and refuses wildcards or unknown products', () => {
+    const config = loadConfig({
+      ...castNativeEnvironment,
+      SYSTEM_MAIL_LINK_HOSTS: 'town=Town.Stage.Visca.ai,town-gateway.stage.visca.ai cast=workspace.stage.latticeruntime.com',
+      SYSTEM_MAIL_LIMIT_PER_RECIPIENT: '5',
+    }).customerDomains;
+    expect(config.systemMailLinkHosts.town).toEqual(['town.stage.visca.ai', 'town-gateway.stage.visca.ai']);
+    expect(config.systemMailLimits.perRecipientPerHour).toBe(5);
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_LINK_HOSTS: 'town=*.visca.ai' })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_LINK_HOSTS: 'web=town.visca.ai' })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_LIMIT_PER_ORGANIZATION: '0' })).toThrow();
+  });
+});
+
+describe('brand words and owners', () => {
+  it('defaults to visca with no exempt owners and reads owner pairs', () => {
+    const defaults = loadConfig(castNativeEnvironment).customerDomains;
+    expect(defaults.systemMailBrandWords).toEqual(['visca']);
+    expect(defaults.systemMailBrandNameOwners.size).toBe(0);
+    const config = loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_BRAND_NAME_OWNERS: 'default:org_visca, default:org_staff' }).customerDomains;
+    expect(config.systemMailBrandNameOwners.size).toBe(2);
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_BRAND_NAME_OWNERS: 'org_visca' })).toThrow();
+    expect(() => loadConfig({ ...castNativeEnvironment, SYSTEM_MAIL_BRAND_WORDS: 'visca.ai' })).toThrow();
+  });
+});
+
 describe('domain event secrets', () => {
   it('accepts a rotation list and refuses short entries', () => {
     const current = 'c'.repeat(32);
