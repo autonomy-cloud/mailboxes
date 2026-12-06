@@ -100,6 +100,22 @@ and a failed check refuses the send.
 | MX 10 | `bounce.H` | `feedback-smtp.<region>.amazonses.com` | both; custom MAIL FROM |
 | TXT | `bounce.H` | `v=spf1 include:amazonses.com -all` | both |
 
+**Receive-only agent mail.** While `SYSTEM_MAIL_PROVIDER=disabled` (no sending
+provider), an `agent_mail` use returns only what receiving needs, and forbids
+sending as the host:
+
+| Type | Name | Value |
+|---|---|---|
+| MX 10 | `H` | `STALWART_MAIL_HOST` |
+| TXT | `H` | `v=spf1 -all` |
+| TXT | `_dmarc.H` | `v=DMARC1; p=reject` (`; rua=…` when set) |
+
+The DKIM key is still generated and kept, but not published; there is no
+provider SPF include and no `bounce.H` rows. Once a sending provider is
+configured, the same use returns the full set above (provision again or read
+`GET /internal/domain-uses/{use_id}`), and the domain service should offer the
+customer the changed records. `system_mail` uses always return the full set.
+
 Domain Connect: the domain service's one-click templates match this TXT/MX set.
 Delegating DKIM by CNAME into a mail-owned zone (rotation without customer DNS
 changes) remains an open decision; it needs mail to write that zone.
@@ -162,6 +178,9 @@ POST /v1/organization-mailboxes/send    {tenant_id, organization_id, mailbox_id,
 
 Organization mailboxes are bound to the product that created them; the full
 contract, errors and destroy semantics are in `ORGANIZATION-MAILBOXES.md`.
+Outside mail from organization mailboxes (approval, caps, kill switches,
+bounce and complaint pauses, unscreened inbound) and the checklist of records
+the platform agents domain needs for it are there too.
 
 Templates and their variables (`templates.ts`; all URL variables https):
 
