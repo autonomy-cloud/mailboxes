@@ -133,8 +133,16 @@ export const organizationMailboxRetireSchema = z.object({
   mailbox_id: immutableId,
 }).strict();
 
+/**
+ * The product's signed approval token for outside mail (see
+ * `organization-mailboxes/approval.ts`): bound to the mailbox and this exact
+ * message, short-lived and used once.
+ */
+export const externalApprovalSchema = z.string().min(3).max(4096).regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u);
+
 // An organization mailbox may leave out `from` (its own platform alias, or its
 // permanent address, with its display name) and `messageId` (generated).
+// `external_approval` is required when any recipient is outside this server.
 export const organizationMailboxSendSchema = z.object({
   tenant_id: organizationId,
   organization_id: organizationId,
@@ -142,7 +150,37 @@ export const organizationMailboxSendSchema = z.object({
   ...mailboxSendContentShape,
   from: mailboxSendContentShape.from.optional(),
   messageId: mailboxSendContentShape.messageId.optional(),
+  external_approval: externalApprovalSchema.optional(),
 }).strict().superRefine(refineMailboxSendContent);
+
+/** Outside-mail kill switches: no `mailbox_id` names the whole organization. */
+export const externalMailPauseSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+  reason: z.string().trim().max(200).refine((value) => !/[\r\n]/u.test(value), 'reason must be one line').default(''),
+}).strict();
+
+export const externalMailResumeSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+}).strict();
+
+/** Operators only: clears the automatic (bounce/complaint) pause. */
+export const clearAutomaticPauseSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+  cleared_by: z.string().regex(/^[A-Za-z0-9_.@-]{1,128}$/u),
+  reason: z.string().trim().min(1).max(200).refine((value) => !/[\r\n]/u.test(value), 'reason must be one line'),
+}).strict();
+
+export const externalMailStatusSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  mailbox_id: immutableId.optional(),
+}).strict();
 
 export const castCalendarEventSchema = z.object({
   title: z.string().trim().min(1).max(512),

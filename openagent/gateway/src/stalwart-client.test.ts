@@ -16,6 +16,7 @@ const config: GatewayConfig = {
   legacyAgentMailDomains: [],
   castDkimSelector: 'cast1',
   mailPublicDeliveryConfigured: false,
+  castMailboxExternalDelivery: true,
   externalRecipientPolicy: 'allowlist',
   externalRecipientAllowlist: { addresses: new Set(), domains: new Set() },
   mailTelemetryWebhookConfigured: false,
@@ -638,6 +639,17 @@ describe('StalwartClient Cast-native provisioning', () => {
     ...config,
     mailPublicDeliveryConfigured: true,
     externalRecipientAllowlist: parseExternalRecipientAllowlist(allowlist),
+  });
+
+  it('refuses Cast agent outside mail unless CAST_MAILBOX_EXTERNAL_DELIVERY is on', async () => {
+    const fetchMock = sendPreamble()
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: [] }));
+    const client = new StalwartClient(
+      { ...deliveryOn('buyer@example.com'), castMailboxExternalDelivery: false },
+      fetchMock as unknown as typeof fetch,
+    );
+    await expect(client.sendCastMailbox(externalSend())).rejects.toMatchObject({ code: 'external_delivery_disabled' });
+    expect(fetchMock).toHaveBeenCalledTimes(8);
   });
 
   it('admits no external recipient by default once delivery is on', async () => {

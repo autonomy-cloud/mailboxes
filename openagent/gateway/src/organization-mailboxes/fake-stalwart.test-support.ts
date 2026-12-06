@@ -152,11 +152,24 @@ export class FakeStalwart {
         messageId: ids('message-id'),
         inReplyTo: ids('in-reply-to'),
         references: ids('references'),
+        // The server's trace headers: only on mail received over SMTP.
+        'header:Received:all': headers.has('received') ? [headers.get('received')] : [],
+        'header:Return-Path:all': headers.has('return-path') ? [headers.get('return-path')] : [],
+        'header:Authentication-Results:all': headers.has('authentication-results') ? [headers.get('authentication-results')] : [],
         textBody: textBody.map(({ partId, type }) => ({ partId, type })),
         bodyValues: Object.fromEntries(parts.map(({ partId, value }) => [partId, { value }])),
       }];
     });
     return { list, notFound: ids.filter((id) => !list.some((email) => email.id === id)) };
+  }
+
+  /** Mail that arrived over SMTP from outside: the server prepends its trace headers. */
+  deliverFromOutside(address: string, raw: string): void {
+    const account = this.accountByAddress(address);
+    if (!account) throw new Error(`No account for ${address}`);
+    const trace = 'Received: from mx.outside.example by mail.visca.test (Stalwart SMTP) with ESMTP\r\n' +
+      'Return-Path: <eve@outside.example>\r\n';
+    this.#store(String(account.id), trace + raw, { [this.#inbox(String(account.id))]: true }, {});
   }
 
   #store(accountId: string, raw: string, mailboxIds: Record<string, boolean>, keywords: Record<string, boolean>): StoredEmail {
@@ -290,6 +303,7 @@ export const testConfig: GatewayConfig = {
   legacyAgentMailDomains: [],
   castDkimSelector: 'cast1',
   mailPublicDeliveryConfigured: false,
+  castMailboxExternalDelivery: false,
   externalRecipientPolicy: 'allowlist',
   externalRecipientAllowlist: { addresses: new Set(), domains: new Set() },
   mailTelemetryWebhookConfigured: false,

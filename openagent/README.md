@@ -71,6 +71,10 @@ To, Cc or Bcc recipient rejects the entire request with HTTP 403 and
 mailbox/alias provisioning remain available. Keep this flag false during the
 domain-only rollout; the hosted mail policy also denies external SMTP egress.
 
+Turning the flag on does not open sending by itself. Cast agent mailboxes
+(`/v1/cast/mailboxes/send`) stay internal-only unless
+`CAST_MAILBOX_EXTERNAL_DELIVERY=true`; organization mailboxes need their own
+switches, a signed approval and shared state (`ORGANIZATION-MAILBOXES.md`).
 Turning the flag on does not open sending by itself. A message with an external
 recipient is still refused whole, with HTTP 403 and before upload or
 submission, unless it passes every check below. Messages with only local

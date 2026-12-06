@@ -19,6 +19,12 @@ export type RecordSettings = {
   feedbackMxHost: string;
   /** Optional aggregate-report address for DMARC (`rua=mailto:`). */
   dmarcReportAddress?: string;
+  /**
+   * No sending provider is configured, so an agent mail host only receives:
+   * it publishes MX, an SPF that allows no sender and a rejecting DMARC. The
+   * DKIM key is kept (it is published once sending is configured).
+   */
+  receiveOnly?: boolean;
 };
 
 /**
@@ -33,6 +39,10 @@ export type RecordSettings = {
  *   ever sent by us, so it rejects; agent mail quarantines while customers
  *   learn the new address.
  * - MX only for agent mail, which receives. System mail has no inbox.
+ *
+ * Receive-only agent mail (no sending provider configured) publishes only MX,
+ * `v=spf1 -all` and `p=reject`: nobody may send as the host until a provider
+ * is configured, and then the full set above is returned.
  */
 export function mailUseRecords(input: {
   hostname: string;
@@ -42,6 +52,14 @@ export function mailUseRecords(input: {
   settings: RecordSettings;
 }): DnsRecord[] {
   const { hostname, purpose, settings } = input;
+  if (purpose === 'agent_mail' && settings.receiveOnly) {
+    const dmarc = ['v=DMARC1', 'p=reject', ...(settings.dmarcReportAddress ? [`rua=mailto:${settings.dmarcReportAddress}`] : [])];
+    return [
+      { type: 'MX', name: hostname, value: settings.mailHost, priority: 10 },
+      { type: 'TXT', name: hostname, value: 'v=spf1 -all' },
+      { type: 'TXT', name: `_dmarc.${hostname}`, value: dmarc.join('; ') },
+    ];
+  }
   const bounceHost = `${settings.mailFromLabel}.${hostname}`;
   const spf = `v=spf1 ${settings.spfInclude} -all`;
   const dmarcPolicy = purpose === 'system_mail' ? 'reject' : 'quarantine';

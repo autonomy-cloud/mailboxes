@@ -3,8 +3,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Redis } from 'ioredis';
 
 /**
- * Short-lived state shared by every gateway replica: send idempotency and
- * per-mailbox hourly send counts. In Valkey (any Redis-protocol server) when
+ * State shared by every gateway replica: send idempotency, per-mailbox
+ * hourly send counts, outside-mail pauses (kept until cleared), the sent
+ * outside messages that bounce and complaint events are matched to, and the
+ * bounce and complaint counts. In Valkey (any Redis-protocol server) when
  * `MAILBOX_STATE_REDIS_URL` is set, so three replicas count one mailbox once;
  * in this process otherwise (local runs and tests), where each replica counts
  * on its own.
@@ -27,6 +29,20 @@ export interface MailboxStateStore {
    * all or none: when any bucket would pass its limit, nothing is counted.
    */
   takeHourly(buckets: readonly HourlyBucket[]): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number; key: string }>;
+  /**
+   * Named flags on `key` that never expire (outside-mail pauses): `setFlag`
+   * writes one field, `clearFlag` removes one, `flags` reads every field of
+   * each key in one call.
+   */
+  setFlag(key: string, field: string, value: string): Promise<void>;
+  clearFlag(key: string, field: string): Promise<void>;
+  flags(keys: readonly string[]): Promise<Array<Record<string, string>>>;
+  /** Keeps `value` under `key` for `ttlSeconds` unless the key is already held; true when written. */
+  remember(key: string, value: string, ttlSeconds: number): Promise<boolean>;
+  recall(key: string): Promise<string | undefined>;
+  forget(key: string): Promise<void>;
+  /** Adds `weight` to `key` in the current fixed window of `windowSeconds`; the window's new total. */
+  countWindow(key: string, windowSeconds: number, weight: number): Promise<number>;
   readonly shared: boolean;
   close(): Promise<void>;
 }
@@ -57,13 +73,63 @@ export function idempotencyFingerprint(body: unknown): string {
 }
 
 export class MemoryMailboxStateStore implements MailboxStateStore {
-  readonly shared = false;
+  readonly shared: boolean;
   readonly #entries = new Map<string, { entry: Entry; expiresAt: number }>();
   readonly #windows = new Map<string, { hour: number; count: number }>();
+  readonly #flags = new Map<string, Map<string, string>>();
+  readonly #remembered = new Map<string, { value: string; expiresAt: number }>();
+  readonly #counts = new Map<string, { window: number; count: number }>();
   readonly #now: () => number;
 
-  constructor(now: () => number = Date.now) {
+  /** `shared` is for tests that stand in for Valkey; a real process never sets it. */
+  constructor(now: () => number = Date.now, shared = false) {
     this.#now = now;
+    this.shared = shared;
+  }
+
+  async setFlag(key: string, field: string, value: string): Promise<void> {
+    const fields = this.#flags.get(key) ?? new Map<string, string>();
+    fields.set(field, value);
+    this.#flags.set(key, fields);
+  }
+
+  async clearFlag(key: string, field: string): Promise<void> {
+    const fields = this.#flags.get(key);
+    fields?.delete(field);
+    if (fields?.size === 0) this.#flags.delete(key);
+  }
+
+  async flags(keys: readonly string[]): Promise<Array<Record<string, string>>> {
+    return keys.map((key) => Object.fromEntries(this.#flags.get(key) ?? []));
+  }
+
+  async remember(key: string, value: string, ttlSeconds: number): Promise<boolean> {
+    const now = this.#now();
+    if (this.#remembered.size > 50_000) {
+      for (const [entryKey, entry] of this.#remembered) if (entry.expiresAt <= now) this.#remembered.delete(entryKey);
+    }
+    const existing = this.#remembered.get(key);
+    if (existing && existing.expiresAt > now) return false;
+    this.#remembered.set(key, { value, expiresAt: now + ttlSeconds * 1_000 });
+    return true;
+  }
+
+  async forget(key: string): Promise<void> {
+    this.#remembered.delete(key);
+  }
+
+  async recall(key: string): Promise<string | undefined> {
+    const existing = this.#remembered.get(key);
+    return existing && existing.expiresAt > this.#now() ? existing.value : undefined;
+  }
+
+  async countWindow(key: string, windowSeconds: number, weight: number): Promise<number> {
+    const window = Math.floor(this.#now() / (windowSeconds * 1_000));
+    const name = `${windowSeconds}\n${key}`;
+    const current = this.#counts.get(name);
+    const count = (current?.window === window ? current.count : 0) + weight;
+    this.#counts.set(name, { window, count });
+    return count;
   }
 
   async claim(key: string, fingerprint: string): Promise<IdempotencyClaim> {
@@ -209,12 +275,51 @@ export class RedisMailboxStateStore implements MailboxStateStore {
     return bucket ? { ok: false, retryAfterSeconds: secondsToNextHour(now), key: bucket.key } : { ok: true };
   }
 
+  async setFlag(key: string, field: string, value: string): Promise<void> {
+    await this.#redis.hset(this.#key('flag', key), field, value);
+  }
+
+  async clearFlag(key: string, field: string): Promise<void> {
+    await this.#redis.hdel(this.#key('flag', key), field);
+  }
+
+  async flags(keys: readonly string[]): Promise<Array<Record<string, string>>> {
+    // One key per call, so this works behind a cluster proxy too.
+    return Promise.all(keys.map((key) => this.#redis.hgetall(this.#key('flag', key))));
+  }
+
+  async remember(key: string, value: string, ttlSeconds: number): Promise<boolean> {
+    return (await this.#redis.set(this.#key('mark', key), value, 'EX', ttlSeconds, 'NX')) === 'OK';
+  }
+
+  async recall(key: string): Promise<string | undefined> {
+    return (await this.#redis.get(this.#key('mark', key))) ?? undefined;
+  }
+
+  async forget(key: string): Promise<void> {
+    await this.#redis.del(this.#key('mark', key));
+  }
+
+  async countWindow(key: string, windowSeconds: number, weight: number): Promise<number> {
+    const window = Math.floor(this.#now() / (windowSeconds * 1_000));
+    const count = await this.#redis.eval(
+      `local count = redis.call('INCRBY', KEYS[1], ARGV[1])
+       redis.call('EXPIRE', KEYS[1], ARGV[2])
+       return count`,
+      1,
+      this.#key('count', `${windowSeconds}\n${key}:${window}`),
+      String(weight),
+      String(windowSeconds + 60),
+    );
+    return Number(count);
+  }
+
   async close(): Promise<void> {
     await this.#redis.quit().catch(() => undefined);
   }
 
   /** Callers' keys are hashed, so no caller text reaches a key name. */
-  #key(kind: 'idem' | 'rate', key: string): string {
+  #key(kind: 'idem' | 'rate' | 'flag' | 'mark' | 'count', key: string): string {
     return `${this.#prefix}${kind}:${createHash('sha256').update(key, 'utf8').digest('base64url')}`;
   }
 }

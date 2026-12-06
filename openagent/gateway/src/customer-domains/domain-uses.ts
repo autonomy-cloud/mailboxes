@@ -34,6 +34,13 @@ export type DomainUseSettings = {
   dmarcReportAddress?: string;
   /** Domains we serve ourselves; never accepted as customer domains. */
   platformSuffixes: readonly string[];
+  /**
+   * `MAIL_AGENT_DOMAINS_RECEIVE_ONLY`: without a sending provider, agent mail
+   * hosts publish receive-only records. Off by default, because records are
+   * computed when read: turning it on changes every existing agent mail
+   * domain's records on its next read.
+   */
+  receiveOnlyWithoutProvider?: boolean;
 };
 
 export class DomainUseConflictError extends Error {
@@ -258,6 +265,8 @@ export class DomainUseService {
         mailFromLabel: this.#settings.mailFromLabel,
         spfInclude: this.#provider.spfInclude,
         feedbackMxHost: this.#provider.feedbackMxHost,
+        // Without a sending provider agent mail only receives (no SPF include, no bounce host).
+        receiveOnly: this.#settings.receiveOnlyWithoutProvider === true && this.#provider.name === 'disabled',
         ...(this.#settings.dmarcReportAddress ? { dmarcReportAddress: this.#settings.dmarcReportAddress } : {}),
       },
     });

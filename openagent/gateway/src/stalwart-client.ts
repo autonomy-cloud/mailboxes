@@ -190,8 +190,17 @@ export type OrganizationSendOptions = {
   /** Whose mailboxes it may mail on this server; `organization` when absent. */
   recipientScope?: RecipientScope;
   maxRecipients?: number;
-  /** Runs after every sender and recipient check, before anything is uploaded or queued. */
-  beforeSubmit?: (marker: MailboxMarker, recipientCount: number) => Promise<void>;
+  /**
+   * Whether this mailbox may mail outside this server at all (the product's
+   * switch); `external_delivery_disabled` when false. The platform checks
+   * (public delivery, sender domain, relay cap, allowlist) apply either way.
+   */
+  externalAllowed?: boolean;
+  /**
+   * Runs after every sender and recipient check, before anything is uploaded
+   * or queued; `externalRecipients` are the distinct outside addresses.
+   */
+  beforeSubmit?: (marker: MailboxMarker, recipientCount: number, externalRecipients: readonly string[]) => Promise<void>;
 };
 
 /** One organization mailbox as a product names it. */
@@ -213,6 +222,10 @@ export type OrganizationMailMessageSummary = {
   mailbox_id: string;
   thread_id: string | null;
   direction: 'inbound' | 'outbound';
+  /** `outside`: received over SMTP, not from an account on this server. Its `from` is not verified. */
+  origin: 'internal' | 'outside';
+  /** True for every `outside` message: products treat it as high risk (unverified sender, unscanned links). */
+  unscreened: boolean;
   from: string | null;
   from_name: string | null;
   to: string[];
@@ -242,7 +255,16 @@ export class InvalidMessageCursorError extends Error {
   }
 }
 
-const SUMMARY_PROPERTIES = ['id', 'threadId', 'mailboxIds', 'keywords', 'from', 'to', 'cc', 'subject', 'preview', 'receivedAt'] as const;
+/**
+ * Trace headers the mail server prepends to every message it receives over
+ * SMTP (and never to one it delivers from its own accounts). A sender can add
+ * more of them but cannot remove the server's, so their absence proves the
+ * message came from an account on this server.
+ */
+const TRACE_HEADER_PROPERTIES = ['header:Received:all', 'header:Return-Path:all', 'header:Authentication-Results:all'] as const;
+const SUMMARY_PROPERTIES = [
+  'id', 'threadId', 'mailboxIds', 'keywords', 'from', 'to', 'cc', 'subject', 'preview', 'receivedAt', ...TRACE_HEADER_PROPERTIES,
+] as const;
 const MESSAGE_PROPERTIES = [
   ...SUMMARY_PROPERTIES, 'replyTo', 'messageId', 'inReplyTo', 'references', 'textBody', 'htmlBody', 'bodyValues',
 ] as const;
@@ -261,13 +283,31 @@ function messageDirection(email: Record<string, unknown>, roles: Map<string, str
     : 'inbound';
 }
 
+/**
+ * `outside` for any arrived message that carries a trace header (or whose
+ * trace headers could not be read): it came over SMTP, from outside this
+ * server or from a client the gateway does not control, and is unscreened.
+ * `internal` only for mail without them: delivered from one of this server's
+ * accounts, or this mailbox's own sent copy.
+ */
+function messageOrigin(email: Record<string, unknown>): 'internal' | 'outside' {
+  // Decided by the headers alone, whatever folder or keyword the message has.
+  return TRACE_HEADER_PROPERTIES.every((property) => Array.isArray(email[property]) && (email[property] as unknown[]).length === 0)
+    ? 'internal'
+    : 'outside';
+}
+
 function messageSummary(email: Record<string, unknown>, mailboxId: string, roles: Map<string, string>): OrganizationMailMessageSummary {
   const from = Array.isArray(email.from) ? email.from.filter(isRecord)[0] : undefined;
+  const direction = messageDirection(email, roles);
+  const origin = messageOrigin(email);
   return {
     id: String(email.id),
     mailbox_id: mailboxId,
     thread_id: typeof email.threadId === 'string' ? email.threadId : null,
-    direction: messageDirection(email, roles),
+    direction,
+    origin,
+    unscreened: origin === 'outside',
     from: typeof from?.email === 'string' ? from.email.toLowerCase() : null,
     from_name: typeof from?.name === 'string' && from.name ? from.name : null,
     to: addressList(email.to),
@@ -928,8 +968,43 @@ export class StalwartClient {
     }, {
       localRecipientsInTenant: (options.recipientScope ?? 'organization') === 'organization',
       ...(options.maxRecipients === undefined ? {} : { maxRecipients: options.maxRecipients }),
-      ...(options.beforeSubmit ? { beforeSubmit: (count: number) => options.beforeSubmit!(found.marker, count) } : {}),
+      ...(options.externalAllowed === undefined ? {} : { externalAllowed: options.externalAllowed }),
+      // Outside mail gets a Message-ID nobody could have chosen in advance:
+      // bounce and complaint events are matched to the mailbox by it.
+      gatewayMessageIdForExternal: true,
+      ...(options.beforeSubmit
+        ? { beforeSubmit: (count: number, external: readonly string[]) => options.beforeSubmit!(found.marker, count, external) }
+        : {}),
     });
+  }
+
+  /** Resolves when the mailbox is the caller's and not destroyed; `MailboxNotFoundError` otherwise. */
+  async assertOrganizationMailbox(input: OrganizationMailboxRef): Promise<void> {
+    const session = await this.#session();
+    await this.#readableOrganizationMailbox(session.apiUrl, primaryAccountId(session), input);
+  }
+
+  /**
+   * Resolves when `product` holds at least one mailbox (not destroyed) of the
+   * organization; `MailboxNotFoundError` otherwise, so a product never acts on
+   * or learns about an organization it has no mailbox in.
+   */
+  async assertOrganizationHeldBy(owner: Owner, product: Product): Promise<void> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const tenantId = await this.#cachedTenant(session.apiUrl, admin, organizationTenantName(owner));
+    if (!tenantId) throw new MailboxNotFoundError();
+    const domainId = await this.#findDomain(session.apiUrl, admin, organizationMailDomain(owner, this.#config.mailDomain));
+    if (!domainId) throw new MailboxNotFoundError();
+    await this.#assertObjectTenant(session.apiUrl, admin, 'Domain', domainId, tenantId);
+    const response = await this.#call(session.apiUrl, admin, 'x:Account/query', { filter: { domainId }, limit: 1_000 });
+    for (const accountId of stringIds(response.ids)) {
+      const account = await this.#optionalRegistryObject(session.apiUrl, admin, 'Account', accountId);
+      if (!account || optionalId(account.memberTenantId) !== tenantId) continue;
+      const marker = decodeMailboxMarker(account.description);
+      if (marker?.product === product && marker.state !== 'destroyed') return;
+    }
+    throw new MailboxNotFoundError();
   }
 
   /** Sets the mailbox's own hourly send cap, kept on its marker. */
@@ -1104,7 +1179,7 @@ export class StalwartClient {
       canonicalAddress,
       owner: 'Cast workspace',
       mailbox: 'Cast agent',
-    }, input);
+    }, input, { externalAllowed: this.#config.castMailboxExternalDelivery });
   }
 
   /**
@@ -1119,8 +1194,12 @@ export class StalwartClient {
       /** Local recipients must be addresses of the sender's own tenant (organization). */
       localRecipientsInTenant?: boolean;
       maxRecipients?: number;
+      /** Outside recipients are refused (`external_delivery_disabled`) when false. */
+      externalAllowed?: boolean;
+      /** With outside recipients, replace the caller's Message-ID with one the gateway makes. */
+      gatewayMessageIdForExternal?: boolean;
       /** Runs after every sender and recipient check, before anything is uploaded or queued. */
-      beforeSubmit?: (recipientCount: number) => Promise<void>;
+      beforeSubmit?: (recipientCount: number, externalRecipients: readonly string[]) => Promise<void>;
     } = {},
   ): Promise<SentCastMailboxMessage> {
     const { canonicalAddress } = scope;
@@ -1189,7 +1268,7 @@ export class StalwartClient {
         localDomains.set(recipientDomain, local);
       }
       if (local) continue;
-      if (!this.#config.mailPublicDeliveryConfigured) throw new ExternalMailDisabledError();
+      if (!this.#config.mailPublicDeliveryConfigured || checks.externalAllowed === false) throw new ExternalMailDisabledError();
       externalRecipients.push(recipient);
     }
     if (externalRecipients.length > 0) {
@@ -1230,6 +1309,10 @@ export class StalwartClient {
       }
     }
 
+    if (externalRecipients.length > 0 && checks.gatewayMessageIdForExternal) {
+      input = { ...input, messageId: `<${randomUUID()}@${splitAddress(from)[1]}>` };
+    }
+
     const identities = await this.#standardCall(
       session.apiUrl,
       adminAccountId,
@@ -1243,7 +1326,7 @@ export class StalwartClient {
       .find((entry) => typeof entry.email === 'string' && entry.email.toLowerCase() === from);
     if (!identity) throw new Error(`Stalwart has no enabled sending identity for ${from}`);
     const identityId = requiredId(identity.id, 'sending identity id');
-    await checks.beforeSubmit?.(recipients.length);
+    await checks.beforeSubmit?.(recipients.length, externalRecipients);
 
     const draftsMailboxId = await this.#draftsMailboxId(session.apiUrl, adminAccountId, accountId);
     const rawMessage = buildRfc5322Message(input, domain);

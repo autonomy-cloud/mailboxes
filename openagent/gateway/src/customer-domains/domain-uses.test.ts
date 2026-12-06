@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { DomainUseConflictError, DomainUseService, domainUseRequestSchema } from './domain-uses.js';
 import { FakeSendingProvider, MemoryDomainUseStore } from './fakes.test-support.js';
+import { DisabledSendingProvider } from './sending-provider.js';
 import { HostnameRefusedError } from './hostnames.js';
 
 const settings = {
@@ -240,5 +241,57 @@ describe('owners are tenant + organization (contract v1.5)', () => {
     expect(() => domainUseRequestSchema.parse({
       use_id: 'u', organization_id: 'o', hostname: 'send.acme.com', purpose: 'system_mail',
     })).toThrow();
+  });
+});
+
+describe('receive-only agent mail (no sending provider)', () => {
+  it('is off unless switched on: existing records do not change', async () => {
+    const service = new DomainUseService(new MemoryDomainUseStore(), new DisabledSendingProvider(), settings);
+    const { records } = await service.provision(acmeAgents);
+    expect(records.some((record) => record.name.endsWith('._domainkey.agents.acme.com'))).toBe(true);
+    expect(records).not.toContainEqual({ type: 'TXT', name: 'agents.acme.com', value: 'v=spf1 -all' });
+  });
+
+  function disabledSetup() {
+    const store = new MemoryDomainUseStore();
+    const service = new DomainUseService(store, new DisabledSendingProvider(), { ...settings, receiveOnlyWithoutProvider: true });
+    return { store, service };
+  }
+
+  it('publishes only MX, a no-sender SPF and a rejecting DMARC, and keeps the key unpublished', async () => {
+    const { store, service } = disabledSetup();
+    const { records } = await service.provision(acmeAgents);
+    expect(records).toEqual([
+      { type: 'MX', name: 'agents.acme.com', value: 'mx.agents.visca.ai', priority: 10 },
+      { type: 'TXT', name: 'agents.acme.com', value: 'v=spf1 -all' },
+      { type: 'TXT', name: '_dmarc.agents.acme.com', value: 'v=DMARC1; p=reject' },
+    ]);
+    // The key exists for when sending is configured.
+    expect(store.signatures.size).toBe(1);
+    expect(JSON.stringify(records)).not.toMatch(/_domainkey|include:|feedback-smtp|bounce\./u);
+    expect((await service.status('use_2'))?.records).toEqual(records);
+  });
+
+  it('returns the full set for the same use once a provider is configured', async () => {
+    const { store, service } = disabledSetup();
+    await service.provision(acmeAgents);
+    const withProvider = new DomainUseService(store, new FakeSendingProvider(), settings);
+    const { records } = await withProvider.provision(acmeAgents);
+    expect(records.map((record) => record.name)).toEqual(expect.arrayContaining([
+      'agents.acme.com', '_dmarc.agents.acme.com', 'bounce.agents.acme.com',
+    ]));
+    expect(records.some((record) => record.name.endsWith('._domainkey.agents.acme.com'))).toBe(true);
+    expect(records).toContainEqual({ type: 'TXT', name: 'agents.acme.com', value: 'v=spf1 include:amazonses.com -all' });
+  });
+
+  it('adds the report address and leaves system mail unchanged', async () => {
+    const store = new MemoryDomainUseStore();
+    const service = new DomainUseService(store, new DisabledSendingProvider(), {
+      ...settings, receiveOnlyWithoutProvider: true, dmarcReportAddress: 'dmarc@visca.ai',
+    });
+    expect((await service.provision(acmeAgents)).records).toContainEqual(
+      { type: 'TXT', name: '_dmarc.agents.acme.com', value: 'v=DMARC1; p=reject; rua=mailto:dmarc@visca.ai' });
+    const system = await service.provision(acmeSystem);
+    expect(system.records.some((record) => record.name.endsWith('._domainkey.send.acme.com'))).toBe(true);
   });
 });
