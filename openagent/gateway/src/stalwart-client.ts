@@ -18,6 +18,7 @@ import {
 import {
   deliverNewMailNotice,
   NEW_MAIL_EVENT,
+  NoticeRefusedError,
   organizationMailboxFromAddress,
 } from './organization-mailboxes/new-mail-events.js';
 import {
@@ -137,8 +138,12 @@ export type OrganizationMailboxSendContent = Omit<MailboxSendContent, 'from' | '
 /** The message part of a send request, without the owner's identifiers. */
 export type MailboxSendContent = Omit<CastMailboxSendInput, 'workspaceId' | 'agentId' | 'permanentAddress'>;
 
-/** `notified`: an organization mailbox's product was told of the message. */
-export type InboundMailForwardResult = 'forwarded' | 'notified' | 'ignored' | 'duplicate';
+/**
+ * `notified`: an organization mailbox's product was told of the message.
+ * `dead_lettered`: the product refused the notice for good (a 4xx); it is
+ * logged and not sent again.
+ */
+export type InboundMailForwardResult = 'forwarded' | 'notified' | 'dead_lettered' | 'ignored' | 'duplicate';
 
 export type MailServiceCapabilities = {
   mailboxProvisioning: boolean;
@@ -1678,7 +1683,7 @@ export class StalwartClient {
     account: Record<string, unknown>,
     domain: Record<string, unknown>,
     mailbox: { owner: Owner; mailboxId: string },
-  ): Promise<'notified' | 'ignored'> {
+  ): Promise<'notified' | 'dead_lettered' | 'ignored'> {
     const marker = decodeMailboxMarker(account.description);
     if (!marker || marker.state !== 'active') return 'ignored';
     const endpoint = this.#config.customerDomains.organizationMailboxes?.events?.[marker.product];
@@ -1689,14 +1694,29 @@ export class StalwartClient {
       optionalId(account.memberTenantId) !== tenantId ||
       optionalId(domain.memberTenantId) !== tenantId
     ) return 'ignored';
-    await deliverNewMailNotice(this.#fetch, endpoint, {
-      event: NEW_MAIL_EVENT,
-      event_id: input.sourceId,
-      tenant_id: mailbox.owner.tenantId,
-      organization_id: mailbox.owner.organizationId,
-      mailbox_id: mailbox.mailboxId,
-      message_id: input.emailId,
-    });
+    try {
+      await deliverNewMailNotice(this.#fetch, endpoint, {
+        event: NEW_MAIL_EVENT,
+        event_id: input.sourceId,
+        tenant_id: mailbox.owner.tenantId,
+        organization_id: mailbox.owner.organizationId,
+        mailbox_id: mailbox.mailboxId,
+        message_id: input.emailId,
+      });
+    } catch (error) {
+      // Transient failures propagate, so the event is not marked done and the
+      // mail server redelivers it.
+      if (!(error instanceof NoticeRefusedError)) throw error;
+      console.error(JSON.stringify({
+        level: 'error',
+        event: 'organization_mailbox.new_mail_dead_letter',
+        product: marker.product,
+        organizationId: mailbox.owner.organizationId,
+        mailboxId: mailbox.mailboxId,
+        status: error.status,
+      }));
+      return 'dead_lettered';
+    }
     console.info(JSON.stringify({
       level: 'info',
       event: 'organization_mailbox.new_mail_notified',

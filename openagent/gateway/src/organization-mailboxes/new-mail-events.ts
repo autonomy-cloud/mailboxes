@@ -102,7 +102,22 @@ export function signNotice(secret: string, timestamp: number, body: string): str
   return `sha256=${createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')}`;
 }
 
-/** Deliver one notice; throws on anything but a 2xx so the mail server redelivers the event. */
+/**
+ * The product refused the notice with a 4xx (other than 408 and 429): sending
+ * it again would be refused again, for example with a wrong secret.
+ */
+export class NoticeRefusedError extends Error {
+  constructor(readonly status: number) {
+    super(`Organization mailbox new-mail notice was refused with HTTP ${status}`);
+  }
+}
+
+/**
+ * Deliver one notice. Throws `NoticeRefusedError` on a permanent refusal (a
+ * 4xx but 408 and 429), and any other error on a transient failure (5xx, 408,
+ * 429, a redirect, a timeout after 10 seconds or a network error), which the
+ * mail server's redelivery retries.
+ */
 export async function deliverNewMailNotice(
   fetchImplementation: typeof fetch,
   endpoint: ProductMailEventEndpoint,
@@ -124,5 +139,9 @@ export async function deliverNewMailNotice(
   });
   // Read and drop the body so the connection is reused.
   await response.arrayBuffer().catch(() => undefined);
-  if (!response.ok) throw new Error(`Organization mailbox new-mail notice failed with HTTP ${response.status}`);
+  if (response.ok) return;
+  if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+    throw new NoticeRefusedError(response.status);
+  }
+  throw new Error(`Organization mailbox new-mail notice failed with HTTP ${response.status}`);
 }

@@ -2,8 +2,10 @@ import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 
 import { StalwartClient } from '../stalwart-client.js';
+import { ingestMailEvents } from '../telemetry.js';
 import {
   deliverNewMailNotice,
+  NoticeRefusedError,
   organizationMailboxFromAddress,
   parseProductEventUrls,
   productEventEndpoints,
@@ -71,11 +73,29 @@ describe('delivering a notice', () => {
     expect(JSON.parse(String(init.body))).toEqual(notice);
   });
 
-  it('throws on a non-2xx answer so the mail server redelivers', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response('no', { status: 503 }));
-    await expect(deliverNewMailNotice(fetchMock as unknown as typeof fetch, {
+  it('throws on a non-2xx answer: a 4xx is permanent, a 5xx, 408 or 429 is not', async () => {
+    const deliver = (status: number) => deliverNewMailNotice(
+      vi.fn().mockResolvedValue(new Response('no', { status })) as unknown as typeof fetch,
+      { url: 'https://town.example/hook', secrets: [SECRET] },
+      notice,
+    );
+    for (const status of [400, 401, 403, 404, 410]) {
+      await expect(deliver(status)).rejects.toBeInstanceOf(NoticeRefusedError);
+    }
+    for (const status of [408, 429, 500, 503]) {
+      const failure = await deliver(status).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).not.toBeInstanceOf(NoticeRefusedError);
+      expect(String(failure)).toMatch(new RegExp(`HTTP ${status}`, 'u'));
+    }
+  });
+
+  it('treats a network error as transient', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+    const failure = await deliverNewMailNotice(fetchMock as unknown as typeof fetch, {
       url: 'https://town.example/hook', secrets: [SECRET],
-    }, notice)).rejects.toThrow(/HTTP 503/u);
+    }, notice).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(TypeError);
   });
 });
 
@@ -166,15 +186,63 @@ describe('the ingest event for an organization mailbox', () => {
     }
   });
 
-  it('fails when the product does not accept the notice, so it is redelivered', async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify(session)))
-      .mockResolvedValueOnce(account('Visca mailbox; product=town; state=active; name=A'))
-      .mockResolvedValueOnce(domain())
-      .mockResolvedValueOnce(tenants()[0])
-      .mockResolvedValueOnce(tenants()[1])
-      .mockResolvedValueOnce(new Response(null, { status: 500 }));
+  const lookups = () => [
+    new Response(JSON.stringify(session)),
+    account('Visca mailbox; product=town; state=active; name=A'),
+    domain(),
+  ];
+
+  it('fails for now on a 5xx, without marking the event done, so it is redelivered', async () => {
+    const fetchMock = vi.fn();
+    for (const response of [...lookups(), ...tenants(), new Response(null, { status: 500 })]) fetchMock.mockResolvedValueOnce(response);
     const client = new StalwartClient(config(town), fetchMock as unknown as typeof fetch);
     await expect(client.forwardInboundMailEvent(event)).rejects.toThrow(/HTTP 500/u);
+    // Redelivered: the notice is sent again (the tenant is cached), and now accepted.
+    for (const response of [...lookups(), new Response(null, { status: 204 })]) fetchMock.mockResolvedValueOnce(response);
+    await expect(client.forwardInboundMailEvent(event)).resolves.toBe('notified');
+  });
+
+  it('dead-letters a notice the product refuses with a 4xx, and answers it as a duplicate after', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const fetchMock = vi.fn();
+      for (const response of [...lookups(), ...tenants(), new Response(null, { status: 401 })]) fetchMock.mockResolvedValueOnce(response);
+      const client = new StalwartClient(config(town), fetchMock as unknown as typeof fetch);
+      await expect(client.forwardInboundMailEvent(event)).resolves.toBe('dead_lettered');
+      const entry = JSON.parse(String(log.mock.calls[0]![0])) as Record<string, unknown>;
+      expect(entry).toEqual({
+        level: 'error',
+        event: 'organization_mailbox.new_mail_dead_letter',
+        product: 'town',
+        organizationId: 'o1',
+        mailboxId: '0a1b2c',
+        status: 401,
+      });
+      await expect(client.forwardInboundMailEvent(event)).resolves.toBe('duplicate');
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
+
+describe('an ingest batch', () => {
+  it('hands every event on, and counts a failure for now without stopping the others', async () => {
+    const log = vi.fn();
+    const forward = vi.fn()
+      .mockResolvedValueOnce('notified')
+      .mockRejectedValueOnce(new Error('Organization mailbox new-mail notice failed with HTTP 503'))
+      .mockResolvedValueOnce('dead_lettered')
+      .mockResolvedValueOnce('forwarded')
+      .mockResolvedValueOnce('duplicate');
+    const summary = await ingestMailEvents([1, 2, 3, 4, 5], forward, log);
+    expect(forward).toHaveBeenCalledTimes(5);
+    expect(summary).toEqual({ accepted: 4, forwarded: 1, notified: 1, dead_lettered: 1, ignored: 0, duplicates: 1, retry: 1 });
+    expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: 'mail_events.ingest_event_failed' }));
+  });
+
+  it('has nothing to retry when every event is done', async () => {
+    const summary = await ingestMailEvents([1, 2], vi.fn().mockResolvedValue('dead_lettered'), vi.fn());
+    expect(summary.retry).toBe(0);
   });
 });

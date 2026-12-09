@@ -412,10 +412,25 @@ reads it back through `messages/get` with its product token, so a forged or
 replayed notice reaches only mail the product could already read. Receivers
 refuse a timestamp more than five minutes away and dedupe on `event_id`.
 
-A notice the product does not answer with a 2xx fails the ingest request, so
-the mail server redelivers the event; one the gateway already delivered is
-answered as a duplicate for an hour (per replica). The ingest route answers 503
-only when neither Cast forwarding nor any product endpoint is configured.
+Each event is delivered on its own, within 10 seconds, and one failing does
+not stop the others in the batch (or Cast forwarding):
+
+- **2xx**: done.
+- **4xx** (but 408 and 429), for example 401 for a wrong secret: permanent.
+  The gateway logs `organization_mailbox.new_mail_dead_letter` with
+  `product`, `organizationId`, `mailboxId` and `status` (no addresses) and
+  treats the event as done; it is not sent again.
+- **5xx, 408, 429, a redirect, a timeout or a network error**: for now. The
+  event stays not done.
+
+After every event of the batch, the ingest answers `503` (with the counts,
+`retry` the events failed for now) when any event failed for now, so the mail
+server redelivers the batch; otherwise `202 {accepted, forwarded, notified,
+dead_lettered, ignored, duplicates, retry: 0}`. Events already done are
+answered as duplicates for an hour (per replica), so a redelivery sends only
+what failed. A malformed event refuses the whole batch with 400 before any is
+handed on. The ingest route answers 503 `service_not_configured` when neither
+Cast forwarding nor any product endpoint is configured.
 
 ## Platform agents domain: records for outside delivery (checklist)
 

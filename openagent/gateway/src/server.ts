@@ -18,7 +18,7 @@ import { customerDomainRoutes, parseBearerToken } from './customer-domains/route
 import { MemoryMailboxStateStore, RedisMailboxStateStore } from './organization-mailboxes/state-store.js';
 import { initializeStalwart } from './startup.js';
 import { ExternalMailRefusedError, StalwartClient } from './stalwart-client.js';
-import { telemetryAccountId } from './telemetry.js';
+import { ingestMailEvents, telemetryAccountId } from './telemetry.js';
 
 const config = loadConfig();
 const stalwart = new StalwartClient(config);
@@ -227,38 +227,32 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       return;
     }
     const payload = parseJson(raw);
-    const events = telemetryEvents(payload);
-    let accepted = 0;
-    let forwarded = 0;
-    let notified = 0;
-    let ignored = 0;
-    let duplicates = 0;
-    for (const event of events) {
-      if (event.type !== 'message-ingest.ham' && event.type !== 'message-ingest.spam') continue;
-      const data = event.data;
-      let accountId: string;
-      try {
-        accountId = telemetryAccountId(data.accountId);
-      } catch (error) {
-        throw new ClientRequestError(
-          error instanceof Error ? error.message : 'Telemetry event has an invalid accountId',
-          400,
-        );
-      }
-      const emailId = scalarId(data.id, 'id');
-      const result = await stalwart.forwardInboundMailEvent({
-        sourceId: `mail:${accountId}:${emailId}`,
-        accountId,
-        emailId,
-        ...(typeof data.messageId === 'string' ? { messageId: data.messageId } : {}),
+    // Every event is checked before any is handed on, so a malformed one
+    // refuses the batch without half of it done.
+    const events = telemetryEvents(payload)
+      .filter((event) => event.type === 'message-ingest.ham' || event.type === 'message-ingest.spam')
+      .map(({ data }) => {
+        let accountId: string;
+        try {
+          accountId = telemetryAccountId(data.accountId);
+        } catch (error) {
+          throw new ClientRequestError(
+            error instanceof Error ? error.message : 'Telemetry event has an invalid accountId',
+            400,
+          );
+        }
+        const emailId = scalarId(data.id, 'id');
+        return {
+          sourceId: `mail:${accountId}:${emailId}`,
+          accountId,
+          emailId,
+          ...(typeof data.messageId === 'string' ? { messageId: data.messageId } : {}),
+        };
       });
-      accepted += 1;
-      if (result === 'forwarded') forwarded += 1;
-      if (result === 'notified') notified += 1;
-      if (result === 'ignored') ignored += 1;
-      if (result === 'duplicate') duplicates += 1;
-    }
-    json(response, 202, { accepted, forwarded, notified, ignored, duplicates });
+    const summary = await ingestMailEvents(events, (event) => stalwart.forwardInboundMailEvent(event));
+    // Some event failed for now: the mail server redelivers the whole batch,
+    // and what was done already is answered as a duplicate then.
+    json(response, summary.retry > 0 ? 503 : 202, summary);
     return;
   }
   const calendarEventMatch = url.pathname.match(/^\/v1\/cast\/calendars\/events\/([^/]+)$/u);
