@@ -318,6 +318,35 @@ Mail an agent sends through a client over SMTP submission is therefore also
 risk (unverified sender even when `from` is a colleague, links and
 attachments unchecked).
 
+## New-mail notices
+
+When the mail server reports a message delivered into an organization mailbox
+(its `message-ingest.*` event to `POST /v1/mail-events/ingest`, the same signed
+hook Cast's agent mailboxes use), the gateway tells the product that holds the
+mailbox. Only an `active` mailbox is announced, only to the product its marker
+names, and only when the account, its domain and the organization's tenant
+agree; anything else is ignored.
+
+```http
+POST <ORGANIZATION_MAILBOX_EVENT_URLS[product]>
+Content-Type: application/json
+X-Visca-Mail-Timestamp: 1800000000
+X-Visca-Mail-Signature: sha256=<hex HMAC-SHA256 over "<timestamp>.<body>">
+
+{"event":"message.received","event_id":"mail:<account>:<email>","tenant_id":"…",
+ "organization_id":"…","mailbox_id":"…","message_id":"…"}
+```
+
+The notice says which message arrived, nothing of its content. The product
+reads it back through `messages/get` with its product token, so a forged or
+replayed notice reaches only mail the product could already read. Receivers
+refuse a timestamp more than five minutes away and dedupe on `event_id`.
+
+A notice the product does not answer with a 2xx fails the ingest request, so
+the mail server redelivers the event; one the gateway already delivered is
+answered as a duplicate for an hour (per replica). The ingest route answers 503
+only when neither Cast forwarding nor any product endpoint is configured.
+
 ## Platform agents domain: records for outside delivery (checklist)
 
 Nothing here is published yet; these are the records `OPENAGENT_MAIL_DOMAIN`
@@ -421,6 +450,8 @@ zero quotas, marked `state=destroyed`. So:
 | `ORGANIZATION_MAILBOX_APPROVAL_SECRETS` | empty | `town=<secret>[,<next>]`: approval signing secrets; none means no outside mail for that product |
 | `CAST_MAILBOX_EXTERNAL_DELIVERY` | `false` | Cast's own agent mailboxes may mail outside (no approval, caps or pauses there) |
 | `MAIL_ADMIN_TOKEN` | unset | operators' token for clearing automatic pauses |
+| `ORGANIZATION_MAILBOX_EVENT_URLS` | empty | `town=<url>`: where each product is told of new mail; none means the product is not told |
+| `ORGANIZATION_MAILBOX_EVENT_SECRETS` | empty | `town=<secret>[,<next>]`: notice signing secrets (≥ 32 characters, the first signs); required for every product with a URL |
 | `ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR` | `10` | outside recipients per mailbox per hour |
 | `ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR` | `50` | outside recipients per organization per hour |
 | `ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_BOUNCES` / `_COMPLAINTS` | `5` / `2` | per mailbox per 24 hours |

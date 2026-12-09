@@ -38,6 +38,8 @@ if (!mailboxState.shared && config.customerDomains.productServiceTokens.size > 0
     message: 'MAILBOX_STATE_REDIS_URL is unset: send idempotency and hourly limits are per replica',
   }));
 }
+const castInboundConfigured = Boolean(config.castAgentMailWebhookUrl && config.castMailboxWebhookSecret);
+const organizationMailEventsConfigured = Object.keys(organizationMailboxConfig?.events ?? {}).length > 0;
 const customerRoutes = customerDomainRoutes({
   customerDomains,
   mailboxes: stalwart,
@@ -102,6 +104,8 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
         customerDomainRecords: ready &&
           Boolean(config.customerDomains.domainUsesToken || config.customerDomains.domainUsesJwt) &&
           backendCapabilities.mailboxProvisioning,
+        organizationMailEvents: ready && Boolean(config.mailTelemetryWebhookConfigured && config.mailTelemetryWebhookSecret) &&
+          organizationMailEventsConfigured,
         systemMail: config.customerDomains.provider.kind !== 'disabled' &&
           config.customerDomains.productServiceTokens.size > 0,
       },
@@ -202,8 +206,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     if (
       !config.mailTelemetryWebhookConfigured ||
       !config.mailTelemetryWebhookSecret ||
-      !config.castAgentMailWebhookUrl ||
-      !config.castMailboxWebhookSecret
+      !(castInboundConfigured || organizationMailEventsConfigured)
     ) {
       json(response, 503, {
         error: 'service_not_configured',
@@ -227,6 +230,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     const events = telemetryEvents(payload);
     let accepted = 0;
     let forwarded = 0;
+    let notified = 0;
     let ignored = 0;
     let duplicates = 0;
     for (const event of events) {
@@ -250,10 +254,11 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       });
       accepted += 1;
       if (result === 'forwarded') forwarded += 1;
+      if (result === 'notified') notified += 1;
       if (result === 'ignored') ignored += 1;
       if (result === 'duplicate') duplicates += 1;
     }
-    json(response, 202, { accepted, forwarded, ignored, duplicates });
+    json(response, 202, { accepted, forwarded, notified, ignored, duplicates });
     return;
   }
   const calendarEventMatch = url.pathname.match(/^\/v1\/cast\/calendars\/events\/([^/]+)$/u);

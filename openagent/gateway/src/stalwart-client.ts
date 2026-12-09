@@ -15,6 +15,11 @@ import {
   SenderNotAllowedError,
   type MailboxMarker,
 } from './organization-mailboxes/marker.js';
+import {
+  deliverNewMailNotice,
+  NEW_MAIL_EVENT,
+  organizationMailboxFromAddress,
+} from './organization-mailboxes/new-mail-events.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveTxt } from 'node:dns/promises';
 import {
@@ -123,7 +128,8 @@ export type OrganizationMailboxSendContent = Omit<MailboxSendContent, 'from' | '
 /** The message part of a send request, without the owner's identifiers. */
 export type MailboxSendContent = Omit<CastMailboxSendInput, 'workspaceId' | 'agentId' | 'permanentAddress'>;
 
-export type InboundMailForwardResult = 'forwarded' | 'ignored' | 'duplicate';
+/** `notified`: an organization mailbox's product was told of the message. */
+export type InboundMailForwardResult = 'forwarded' | 'notified' | 'ignored' | 'duplicate';
 
 export type MailServiceCapabilities = {
   mailboxProvisioning: boolean;
@@ -1526,12 +1532,6 @@ export class StalwartClient {
   async #forwardInboundMailEventOnce(
     input: InboundMailTelemetryEvent,
   ): Promise<Exclude<InboundMailForwardResult, 'duplicate'>> {
-    const targetUrl = this.#config.castAgentMailWebhookUrl;
-    const targetSecret = this.#config.castMailboxWebhookSecret;
-    if (!targetUrl || !targetSecret) {
-      throw new Error('Cast inbound mail webhook is not configured');
-    }
-
     const session = await this.#session();
     const adminAccountId = primaryAccountId(session);
     const account = await this.#optionalRegistryObject(
@@ -1551,6 +1551,13 @@ export class StalwartClient {
     if (!domain) return 'ignored';
     const localPart = requiredString(account.name, 'inbound mailbox local part');
     const domainName = requiredString(domain.name, 'inbound mailbox domain name');
+    const organizationMailbox = organizationMailboxFromAddress(localPart, domainName, this.#config.mailDomain);
+    if (organizationMailbox) {
+      return this.#notifyOrganizationMailbox(session, adminAccountId, input, account, domain, organizationMailbox);
+    }
+    const targetUrl = this.#config.castAgentMailWebhookUrl;
+    const targetSecret = this.#config.castMailboxWebhookSecret;
+    if (!targetUrl || !targetSecret) return 'ignored';
     if (!isCastAgentLocalPart(localPart) || !/^wsp-[a-z0-9]+\.[a-z0-9.-]+$/u.test(domainName)) {
       return 'ignored';
     }
@@ -1588,6 +1595,47 @@ export class StalwartClient {
       throw new Error(`Cast inbound mail webhook failed with HTTP ${response.status}`);
     }
     return 'forwarded';
+  }
+
+  /**
+   * Tell the product holding an organization mailbox that `input` arrived in
+   * it. Only an active mailbox whose account, domain and organization tenant
+   * agree is announced, and only to its own product; anything else is ignored.
+   */
+  async #notifyOrganizationMailbox(
+    session: JmapSession,
+    adminAccountId: string,
+    input: InboundMailTelemetryEvent,
+    account: Record<string, unknown>,
+    domain: Record<string, unknown>,
+    mailbox: { owner: Owner; mailboxId: string },
+  ): Promise<'notified' | 'ignored'> {
+    const marker = decodeMailboxMarker(account.description);
+    if (!marker || marker.state !== 'active') return 'ignored';
+    const endpoint = this.#config.customerDomains.organizationMailboxes?.events?.[marker.product];
+    if (!endpoint) return 'ignored';
+    const tenantId = await this.#cachedTenant(session.apiUrl, adminAccountId, organizationTenantName(mailbox.owner));
+    if (
+      !tenantId ||
+      optionalId(account.memberTenantId) !== tenantId ||
+      optionalId(domain.memberTenantId) !== tenantId
+    ) return 'ignored';
+    await deliverNewMailNotice(this.#fetch, endpoint, {
+      event: NEW_MAIL_EVENT,
+      event_id: input.sourceId,
+      tenant_id: mailbox.owner.tenantId,
+      organization_id: mailbox.owner.organizationId,
+      mailbox_id: mailbox.mailboxId,
+      message_id: input.emailId,
+    });
+    console.info(JSON.stringify({
+      level: 'info',
+      event: 'organization_mailbox.new_mail_notified',
+      product: marker.product,
+      organizationId: mailbox.owner.organizationId,
+      mailboxId: mailbox.mailboxId,
+    }));
+    return 'notified';
   }
 
   async #downloadRawMessage(
