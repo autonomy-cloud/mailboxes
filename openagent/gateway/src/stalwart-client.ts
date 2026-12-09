@@ -20,6 +20,15 @@ import {
   NEW_MAIL_EVENT,
   organizationMailboxFromAddress,
 } from './organization-mailboxes/new-mail-events.js';
+import {
+  dmarcAligned,
+  headerList,
+  organizationMarked,
+  screeningHeaders,
+  SENDER_MARK_HEADER,
+  senderMark,
+  senderMarkKey,
+} from './organization-mailboxes/sender-verification.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveTxt } from 'node:dns/promises';
 import {
@@ -243,18 +252,27 @@ export type OrganizationMailMessageSummary = {
 };
 
 /**
- * Who the sender of an arrived message is known to be, decided by this server:
- * - `organization`: delivered from an account on this server whose `from`
- *   address is on a domain of the mailbox's own organization.
- * - `dmarc_aligned`: received over SMTP, and this server's own (top-most)
- *   `Authentication-Results` says `dmarc=pass` for the `from` domain. Headers
- *   below it were added by others and are never read.
+ * Who the sender of an arrived message is known to be, decided by this server
+ * (see `organization-mailboxes/sender-verification.ts`):
+ * - `organization`: the message carries this gateway's own signed mark
+ *   (`X-Visca-Sender`) for its Message-ID, naming the reading mailbox's
+ *   tenant and organization: the gateway sent it from a mailbox of that
+ *   organization.
+ * - `dmarc_aligned`: the first `Received` is this server's, from an
+ *   unauthenticated SMTP session, and the first `Authentication-Results` is
+ *   this server's and says `dmarc=pass` for the `from` domain.
  * - `none`: anything else, and every outbound copy.
  */
 export type SenderVerification = 'organization' | 'dmarc_aligned' | 'none';
 
 export type OrganizationMailMessage = OrganizationMailMessageSummary & {
   sender_verification: SenderVerification;
+  /**
+   * Screening headers present on the message (lower-case names, first value,
+   * unfolded, trimmed, at most 256 characters): `auto-submitted`,
+   * `precedence`, `list-id`, `list-unsubscribe`, `x-auto-response-suppress`.
+   */
+  headers: Partial<Record<string, string>>;
   reply_to: string[];
   text: string;
   message_id: string | null;
@@ -284,8 +302,9 @@ const TRACE_HEADER_PROPERTIES = ['header:Received:all', 'header:Return-Path:all'
 const SUMMARY_PROPERTIES = [
   'id', 'threadId', 'mailboxIds', 'keywords', 'from', 'to', 'cc', 'subject', 'preview', 'receivedAt', ...TRACE_HEADER_PROPERTIES,
 ] as const;
+// `headers`: every header field in order, for sender verification and screening.
 const MESSAGE_PROPERTIES = [
-  ...SUMMARY_PROPERTIES, 'replyTo', 'messageId', 'inReplyTo', 'references', 'textBody', 'htmlBody', 'bodyValues',
+  ...SUMMARY_PROPERTIES, 'headers', 'replyTo', 'messageId', 'inReplyTo', 'references', 'textBody', 'htmlBody', 'bodyValues',
 ] as const;
 /** Larger bodies are cut; the API is for agents reading mail, not archiving it. */
 const MAX_TEXT_BODY_BYTES = 1024 * 1024;
@@ -314,22 +333,6 @@ function messageOrigin(email: Record<string, unknown>): 'internal' | 'outside' {
   return TRACE_HEADER_PROPERTIES.every((property) => Array.isArray(email[property]) && (email[property] as unknown[]).length === 0)
     ? 'internal'
     : 'outside';
-}
-
-/**
- * Whether one raw `Authentication-Results` value was written by `authservId`
- * (this server) and says `dmarc=pass` with `header.from` equal to `fromDomain`.
- */
-export function dmarcPassFor(raw: string, authservId: string, fromDomain: string): boolean {
-  // Unfold, and drop comments: `dmarc=pass (p=reject) header.from=x`.
-  const unfolded = raw.replace(/\r?\n[ \t]+/gu, ' ').replace(/\([^()]*\)/gu, ' ');
-  const [server, ...results] = unfolded.split(';').map((part) => part.trim());
-  // The authserv-id may carry a version: `mail.example 1`.
-  if (!server || server.split(/\s+/u)[0]?.toLowerCase() !== authservId.toLowerCase()) return false;
-  return results.some((result) => {
-    const words = result.toLowerCase().split(/\s+/u);
-    return words[0] === 'dmarc=pass' && words.includes(`header.from=${fromDomain.toLowerCase()}`);
-  });
 }
 
 function messageSummary(email: Record<string, unknown>, mailboxId: string, roles: Map<string, string>): OrganizationMailMessageSummary {
@@ -447,6 +450,8 @@ export class StalwartClient {
   readonly #inboundInFlight = new Map<string, Promise<InboundMailForwardResult>>();
   #customerSenderCheck: CustomerSenderCheck | undefined;
   readonly #tenantIds = new Map<string, { id: string; expiresAt: number }>();
+  /** Signs and verifies the gateway's own organization-sender mark; see `sender-verification.ts`. */
+  readonly #senderMarkKey: Buffer;
 
   constructor(
     config: GatewayConfig,
@@ -456,6 +461,7 @@ export class StalwartClient {
     this.#config = config;
     this.#fetch = fetchImplementation;
     this.#resolveTxt = resolveTxtImplementation;
+    this.#senderMarkKey = senderMarkKey(config.stalwartAdminPassword);
   }
 
   /** Installs the policy that admits customer agent domains as external senders. */
@@ -1007,6 +1013,7 @@ export class StalwartClient {
       // Outside mail gets a Message-ID nobody could have chosen in advance:
       // bounce and complaint events are matched to the mailbox by it.
       gatewayMessageIdForExternal: true,
+      organizationMark: { owner, mailboxId: normalizedImmutableId(mailboxId, 'mailboxId') },
       ...(options.beforeSubmit
         ? { beforeSubmit: (count: number, external: readonly string[]) => options.beforeSubmit!(found.marker, count, external) }
         : {}),
@@ -1146,9 +1153,11 @@ export class StalwartClient {
     if (!email) throw new MessageNotFoundError();
     const roles = await this.#mailboxRoles(session.apiUrl, admin, found.accountId);
     const summary = messageSummary(email, input.mailboxId, roles);
+    const headers = headerList(email.headers);
     return {
       ...summary,
-      sender_verification: await this.#senderVerification(session.apiUrl, admin, found.tenantId, summary, email),
+      sender_verification: this.#senderVerification(input.owner, summary, email, headers),
+      headers: screeningHeaders(headers),
       reply_to: addressList(email.replyTo),
       text: messageText(email),
       message_id: angleAddress(firstString(email.messageId)),
@@ -1159,27 +1168,18 @@ export class StalwartClient {
     };
   }
 
-  async #senderVerification(
-    apiUrl: string,
-    admin: string,
-    tenantId: string,
+  #senderVerification(
+    owner: Owner,
     summary: OrganizationMailMessageSummary,
     email: Record<string, unknown>,
-  ): Promise<SenderVerification> {
-    if (summary.direction !== 'inbound' || !summary.from) return 'none';
-    const fromDomain = summary.from.slice(summary.from.lastIndexOf('@') + 1);
-    if (!fromDomain || !summary.from.includes('@')) return 'none';
-    if (summary.origin === 'internal') {
-      const domainId = await this.#findDomain(apiUrl, admin, fromDomain);
-      if (!domainId) return 'none';
-      const domain = await this.#optionalRegistryObject(apiUrl, admin, 'Domain', domainId);
-      return domain && optionalId(domain.memberTenantId) === tenantId ? 'organization' : 'none';
-    }
-    const results = email['header:Authentication-Results:all'];
-    const top = Array.isArray(results) ? results[0] : undefined;
-    return typeof top === 'string' && dmarcPassFor(top, this.#config.stalwartServerHostname, fromDomain)
-      ? 'dmarc_aligned'
-      : 'none';
+    headers: ReturnType<typeof headerList>,
+  ): SenderVerification {
+    if (summary.direction !== 'inbound') return 'none';
+    if (organizationMarked(this.#senderMarkKey, headers, email.messageId, owner)) return 'organization';
+    const from = summary.from;
+    const at = from?.lastIndexOf('@') ?? -1;
+    if (!from || at < 1 || at === from.length - 1) return 'none';
+    return dmarcAligned(headers, this.#config.stalwartServerHostname, from.slice(at + 1)) ? 'dmarc_aligned' : 'none';
   }
 
   async #readableOrganizationMailbox(apiUrl: string, admin: string, input: OrganizationMailboxRef): Promise<OrganizationMailboxRecord> {
@@ -1301,6 +1301,12 @@ export class StalwartClient {
       gatewayMessageIdForExternal?: boolean;
       /** Runs after every sender and recipient check, before anything is uploaded or queued. */
       beforeSubmit?: (recipientCount: number, externalRecipients: readonly string[]) => Promise<void>;
+      /**
+       * Sign the message as sent by this organization mailbox (`X-Visca-Sender`)
+       * when every recipient is an address of the sender's own tenant, so the
+       * mark never reaches anyone who could replay it elsewhere.
+       */
+      organizationMark?: { owner: Owner; mailboxId: string };
     } = {},
   ): Promise<SentCastMailboxMessage> {
     const { canonicalAddress } = scope;
@@ -1354,21 +1360,25 @@ export class StalwartClient {
     if (checks.maxRecipients !== undefined && recipients.length > checks.maxRecipients) {
       throw new RecipientLimitError(checks.maxRecipients);
     }
-    const localDomains = new Map<string, boolean>();
+    const localDomains = new Map<string, { local: boolean; inTenant: boolean }>();
     const externalRecipients: string[] = [];
+    let everyRecipientInTenant = true;
     for (const recipient of recipients) {
       const recipientDomain = splitAddress(recipient)[1];
-      let local = localDomains.get(recipientDomain);
-      if (local === undefined) {
+      let known = localDomains.get(recipientDomain);
+      if (known === undefined) {
         const recipientDomainId = await this.#findDomain(session.apiUrl, adminAccountId, recipientDomain);
-        local = Boolean(recipientDomainId);
-        if (recipientDomainId && checks.localRecipientsInTenant) {
+        let inTenant = false;
+        if (recipientDomainId && (checks.localRecipientsInTenant || checks.organizationMark)) {
           const owned = await this.#registryObject(session.apiUrl, adminAccountId, 'Domain', recipientDomainId);
-          if (optionalId(owned.memberTenantId) !== tenantId) throw new RecipientOutsideScopeError();
+          inTenant = optionalId(owned.memberTenantId) === tenantId;
+          if (!inTenant && checks.localRecipientsInTenant) throw new RecipientOutsideScopeError();
         }
-        localDomains.set(recipientDomain, local);
+        known = { local: Boolean(recipientDomainId), inTenant };
+        localDomains.set(recipientDomain, known);
       }
-      if (local) continue;
+      if (!known.inTenant) everyRecipientInTenant = false;
+      if (known.local) continue;
       if (!this.#config.mailPublicDeliveryConfigured || checks.externalAllowed === false) throw new ExternalMailDisabledError();
       externalRecipients.push(recipient);
     }
@@ -1413,6 +1423,12 @@ export class StalwartClient {
     if (externalRecipients.length > 0 && checks.gatewayMessageIdForExternal) {
       input = { ...input, messageId: `<${randomUUID()}@${splitAddress(from)[1]}>` };
     }
+    const extraHeaders: string[] = [];
+    if (checks.organizationMark && everyRecipientInTenant) {
+      if (!input.messageId) input = { ...input, messageId: `<${randomUUID()}@${splitAddress(from)[1]}>` };
+      const { owner, mailboxId } = checks.organizationMark;
+      extraHeaders.push(`${SENDER_MARK_HEADER}: ${senderMark(this.#senderMarkKey, owner, mailboxId, input.messageId)}`);
+    }
 
     const identities = await this.#standardCall(
       session.apiUrl,
@@ -1430,7 +1446,7 @@ export class StalwartClient {
     await checks.beforeSubmit?.(recipients.length, externalRecipients);
 
     const draftsMailboxId = await this.#draftsMailboxId(session.apiUrl, adminAccountId, accountId);
-    const rawMessage = buildRfc5322Message(input, domain);
+    const rawMessage = buildRfc5322Message(input, domain, extraHeaders);
     const blobId = await this.#uploadMessage(session, accountId, rawMessage.bytes);
     const imported = await this.#standardCall(
       session.apiUrl,
@@ -2666,9 +2682,11 @@ function accountAddresses(
   return addresses;
 }
 
+/** `extraHeaders` are complete header lines the gateway itself wrote, never caller input. */
 function buildRfc5322Message(
   input: MailboxSendContent,
   senderDomain: string,
+  extraHeaders: readonly string[] = [],
 ): { bytes: Uint8Array; messageId: string } {
   const messageId = input.messageId || `<${randomUUID()}@${senderDomain}>`;
   const headers = [
@@ -2682,6 +2700,7 @@ function buildRfc5322Message(
     `Message-ID: ${messageId}`,
     ...(input.inReplyTo ? [`In-Reply-To: ${input.inReplyTo}`] : []),
     ...(input.references.length > 0 ? [`References: ${input.references.join(' ')}`] : []),
+    ...extraHeaders,
     'MIME-Version: 1.0',
   ];
   const body = mimeBody(input);
