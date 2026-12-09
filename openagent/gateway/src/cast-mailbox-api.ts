@@ -105,6 +105,12 @@ export const organizationMailboxEnsureSchema = z.object({
   sends_per_hour: sendsPerHour.optional(),
 }).strict();
 
+export const organizationMailboxLabelSchema = z.object({
+  tenant_id: organizationId,
+  organization_id: organizationId,
+  label: z.string().trim().min(1).max(63),
+}).strict();
+
 export const organizationMailboxSendLimitSchema = z.object({
   tenant_id: organizationId,
   organization_id: organizationId,

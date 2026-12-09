@@ -141,6 +141,52 @@ export type CastDkimRecord = {
   dnsPublished: boolean;
 };
 
+export type ReadableDomainRecords = {
+  product: Product;
+  domain: string;
+  records: Array<{ name: string; type: 'MX' | 'TXT'; value: string; priority?: number }>;
+  /** False until the mail server has made the domain's DKIM key. */
+  dkimReady: boolean;
+};
+
+/** The label is held by another organization. */
+export class ReadableLabelTakenError extends Error {
+  constructor() {
+    super('This label is held by another organization');
+  }
+}
+
+/** The label is not one DNS label this service hands out. */
+export class InvalidReadableLabelError extends Error {}
+
+/** The product has no readable agent mail domain here. */
+export class ReadableDomainNotConfiguredError extends Error {
+  constructor() {
+    super('This product has no readable agent mail domain here');
+  }
+}
+
+/** Labels kept for the mail host and its records, and lookalikes of them. */
+const RESERVED_READABLE_LABELS = new Set([
+  'mx', 'mail', 'smtp', 'imap', 'pop', 'www', 'bounce', 'feedback', 'postmaster', 'abuse',
+  'admin', 'root', 'support', 'security', 'noreply', 'no-reply', 'visca', 'town', 'agents',
+  'stage', 'release', 'api', 'id', 'auth', 'login',
+]);
+
+/** One lowercase DNS label: letters, digits and inner hyphens, at most 63, never `org-…`, `xn--…` or reserved. */
+export function validReadableLabel(label: string): string {
+  const value = label.trim().toLowerCase();
+  if (
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(value) ||
+    value.startsWith('org-') ||
+    value.slice(2, 4) === '--' ||
+    RESERVED_READABLE_LABELS.has(value)
+  ) {
+    throw new InvalidReadableLabelError('A label is one DNS label of lowercase letters, digits and inner hyphens, not reserved');
+  }
+  return value;
+}
+
 export type ExternalMailRefusalCode =
   | 'external_delivery_disabled'
   | 'external_sender_not_allowed'
@@ -534,41 +580,31 @@ export class StalwartClient {
   async ensureCastMailConfiguration(): Promise<void> {
     const session = await this.#session();
     const adminAccountId = primaryAccountId(session);
-    let domainId = await this.#findDomain(
-      session.apiUrl,
-      adminAccountId,
-      this.#config.mailDomain,
-    );
-    if (!domainId) {
-      const created = await this.#call(session.apiUrl, adminAccountId, 'x:Domain/set', {
-        create: { platform: { name: this.#config.mailDomain, isEnabled: true,
-          certificateManagement: { '@type': 'Manual' }, dnsManagement: { '@type': 'Manual' },
-          dkimManagement: { '@type': 'Automatic' } } },
-      });
-      domainId = optionalId(asRecord(asRecord(created.created).platform).id)
-        ?? await this.#findDomain(session.apiUrl, adminAccountId, this.#config.mailDomain);
-      if (!domainId) throw new Error('Platform mail domain provisioning is pending');
+    const platformId = await this.#ensureSigningBase(session.apiUrl, adminAccountId, this.#config.mailDomain);
+    const readableBases = this.#readableAgentMailBases();
+    const readableIds = new Map<string, string>();
+    for (const base of readableBases) {
+      readableIds.set(base, await this.#ensureSigningBase(session.apiUrl, adminAccountId, base));
     }
 
+    // Mail from a platform subdomain (an organization's `org-…` or readable
+    // `<label>.` domain) is signed with its parent's key, never its own.
+    const legacyBases = ['agents.openagent.md', 'agents.stage.openagent.md', 'agents.visca.ai'];
+    const bases = [...new Set([this.#config.mailDomain, ...legacyBases, ...readableBases])];
+    const underBase = (base: string) => `sender_domain == '${base}' || ends_with(sender_domain, '.${base}')`;
     const senderAuth = await this.#call(session.apiUrl, adminAccountId, 'x:SenderAuth/set', {
       update: {
         singleton: {
           dkimSignDomain: {
             match: {
               '0': {
-                if: `is_local_domain(sender_domain) && !is_empty(authenticated_as) && !(${[...new Set([this.#config.mailDomain, 'agents.openagent.md', 'agents.stage.openagent.md', 'agents.visca.ai'])].map((base) => `sender_domain == '${base}' || ends_with(sender_domain, '.${base}')`).join(' || ')})`,
+                if: `is_local_domain(sender_domain) && !is_empty(authenticated_as) && !(${bases.map(underBase).join(' || ')})`,
                 then: 'sender_domain',
               },
               ...Object.fromEntries(
-                ['agents.openagent.md', 'agents.stage.openagent.md', 'agents.visca.ai']
+                bases
                   .filter((base) => base !== this.#config.mailDomain)
-                  .map((base, index) => [
-                    String(index + 1),
-                    {
-                      if: `sender_domain == '${base}' || ends_with(sender_domain, '.${base}')`,
-                      then: `'${base}'`,
-                    },
-                  ]),
+                  .map((base, index) => [String(index + 1), { if: underBase(base), then: `'${base}'` }]),
               ),
             },
             else: `'${this.#config.mailDomain}'`,
@@ -579,43 +615,149 @@ export class StalwartClient {
     });
     assertNoSetFailures(senderAuth, 'Parent-domain sender authentication configuration');
 
-    const activeRsaSignatures = await this.#activeParentRsaSignatures(
-      session.apiUrl,
-      adminAccountId,
-      domainId,
-    );
-    if (activeRsaSignatures.length === 0) {
-      const prepare = await this.#call(session.apiUrl, adminAccountId, 'x:Domain/set', {
-        update: { [domainId]: { dkimManagement: { '@type': 'Automatic' } } },
-      });
-      assertNoSetFailures(prepare, 'Platform DKIM setup');
-      throw new Error('Platform DKIM generation is pending');
-    }
-    if (activeRsaSignatures.length !== 1) {
-      throw new Error(
-        `Expected exactly one active RSA signer for ${this.#config.mailDomain}, found ${activeRsaSignatures.length}`,
-      );
-    }
-    const domain = await this.#registryObject(session.apiUrl, adminAccountId, 'Domain', domainId);
-    if (asRecord(domain.dkimManagement)['@type'] === 'Automatic') {
-      const manual = await this.#call(session.apiUrl, adminAccountId, 'x:Domain/set', {
-        update: { [domainId]: { dkimManagement: { '@type': 'Manual' } } },
-      });
-      assertNoSetFailures(manual, 'Stable parent-domain DKIM freeze');
-    }
-    const signature = activeRsaSignatures[0];
-    if (!signature) {
-      throw new Error('Active parent-domain RSA signer disappeared during configuration');
-    }
-    if (signature.selector !== this.#config.castDkimSelector) {
-      const signatureId = requiredString(signature.id, 'Active RSA signer id');
-      const renamed = await this.#call(session.apiUrl, adminAccountId, 'x:DkimSignature/set', {
-        update: { [signatureId]: { selector: this.#config.castDkimSelector } },
-      });
-      assertNoSetFailures(renamed, 'Stable parent-domain DKIM selector');
+    await this.#freezeParentSigner(session.apiUrl, adminAccountId, this.#config.mailDomain, platformId);
+    for (const [base, id] of readableIds) {
+      await this.#freezeParentSigner(session.apiUrl, adminAccountId, base, id);
     }
     await this.#reloadSettings(session.apiUrl, adminAccountId);
     await this.#invalidateCaches(session.apiUrl, adminAccountId);
+  }
+
+  /** The readable agent mail domains of every product (`agents.town.visca.ai`). */
+  #readableAgentMailBases(): string[] {
+    return [...new Set(Object.values(this.#config.customerDomains.organizationMailboxes?.readableDomains ?? {}))];
+  }
+
+  /** A parent signing domain, made with automatic DKIM when it does not exist yet. */
+  async #ensureSigningBase(apiUrl: string, adminAccountId: string, name: string): Promise<string> {
+    let domainId = await this.#findDomain(apiUrl, adminAccountId, name);
+    if (!domainId) {
+      const created = await this.#call(apiUrl, adminAccountId, 'x:Domain/set', {
+        create: { platform: { name, isEnabled: true,
+          certificateManagement: { '@type': 'Manual' }, dnsManagement: { '@type': 'Manual' },
+          dkimManagement: { '@type': 'Automatic' } } },
+      });
+      domainId = optionalId(asRecord(asRecord(created.created).platform).id)
+        ?? await this.#findDomain(apiUrl, adminAccountId, name);
+      if (!domainId) throw new Error(`Mail domain ${name} provisioning is pending`);
+    }
+    return domainId;
+  }
+
+  /**
+   * Exactly one active RSA signer for `name`, under the stable selector, with
+   * automatic DKIM turned off so the published key never rotates by itself.
+   */
+  async #freezeParentSigner(apiUrl: string, adminAccountId: string, name: string, domainId: string): Promise<void> {
+    const activeRsaSignatures = await this.#activeParentRsaSignatures(apiUrl, adminAccountId, domainId);
+    if (activeRsaSignatures.length === 0) {
+      const prepare = await this.#call(apiUrl, adminAccountId, 'x:Domain/set', {
+        update: { [domainId]: { dkimManagement: { '@type': 'Automatic' } } },
+      });
+      assertNoSetFailures(prepare, `DKIM setup for ${name}`);
+      throw new Error(`DKIM generation for ${name} is pending`);
+    }
+    if (activeRsaSignatures.length !== 1) {
+      throw new Error(`Expected exactly one active RSA signer for ${name}, found ${activeRsaSignatures.length}`);
+    }
+    const domain = await this.#registryObject(apiUrl, adminAccountId, 'Domain', domainId);
+    if (asRecord(domain.dkimManagement)['@type'] === 'Automatic') {
+      const manual = await this.#call(apiUrl, adminAccountId, 'x:Domain/set', {
+        update: { [domainId]: { dkimManagement: { '@type': 'Manual' } } },
+      });
+      assertNoSetFailures(manual, `Stable DKIM freeze for ${name}`);
+    }
+    const signature = activeRsaSignatures[0];
+    if (!signature) throw new Error(`Active RSA signer for ${name} disappeared during configuration`);
+    if (signature.selector !== this.#config.castDkimSelector) {
+      const signatureId = requiredString(signature.id, 'Active RSA signer id');
+      const renamed = await this.#call(apiUrl, adminAccountId, 'x:DkimSignature/set', {
+        update: { [signatureId]: { selector: this.#config.castDkimSelector } },
+      });
+      assertNoSetFailures(renamed, `Stable DKIM selector for ${name}`);
+    }
+  }
+
+  /**
+   * The DNS records a product's readable agent mail domain needs: a wildcard
+   * and apex MX to the mail host, receive-only SPF and DMARC until outside
+   * mail is on, and the DKIM key its organizations' labels are signed with.
+   */
+  async readableAgentMailRecords(): Promise<ReadableDomainRecords[]> {
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const out: ReadableDomainRecords[] = [];
+    for (const [product, base] of Object.entries(this.#config.customerDomains.organizationMailboxes?.readableDomains ?? {})) {
+      const domainId = await this.#findDomain(session.apiUrl, admin, base);
+      const signature = domainId ? await this.#castDkimSignature(session.apiUrl, admin, domainId) : undefined;
+      const mx = { type: 'MX' as const, priority: 10, value: this.#config.stalwartMailHost };
+      out.push({
+        product: product as Product,
+        domain: base,
+        records: [
+          { name: base, ...mx },
+          { name: `*.${base}`, ...mx },
+          { name: base, type: 'TXT', value: 'v=spf1 -all' },
+          { name: `*.${base}`, type: 'TXT', value: 'v=spf1 -all' },
+          { name: `_dmarc.${base}`, type: 'TXT', value: 'v=DMARC1; p=reject' },
+          ...(typeof signature?.publicKey === 'string'
+            ? [{ name: `${this.#config.castDkimSelector}._domainkey.${base}`, type: 'TXT' as const,
+                value: `v=DKIM1; k=rsa; h=sha256; p=${signature.publicKey}` }]
+            : []),
+        ],
+        dkimReady: typeof signature?.publicKey === 'string',
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Hold `<label>.<readable domain>` for the organization: the readable
+   * subdomain its mailboxes get addresses on (`ada@acme.agents.town.visca.ai`).
+   * The mail server's domain registry is the record: a label another
+   * organization holds is `ReadableLabelTakenError`; the same organization
+   * gets its own label back. Only a product holding a mailbox of the
+   * organization may claim one, and only on its own readable domain.
+   */
+  async claimReadableLabel(input: { owner: Owner; product: Product; label: string }): Promise<{ domain: string; created: boolean }> {
+    const base = this.#config.customerDomains.organizationMailboxes?.readableDomains?.[input.product];
+    if (!base) throw new ReadableDomainNotConfiguredError();
+    const label = validReadableLabel(input.label);
+    await this.assertOrganizationHeldBy(input.owner, input.product);
+    const domain = `${label}.${base}`;
+    const session = await this.#session();
+    const admin = primaryAccountId(session);
+    const tenant = await this.#ensureNamedTenant(session.apiUrl, admin, organizationTenantName(input.owner));
+    const existing = await this.#findDomain(session.apiUrl, admin, domain);
+    if (existing) {
+      const held = await this.#registryObject(session.apiUrl, admin, 'Domain', existing);
+      if (optionalId(held.memberTenantId) !== tenant.id) throw new ReadableLabelTakenError();
+      return { domain, created: false };
+    }
+    try {
+      const made = await this.#ensureCastDomain(
+        session.apiUrl, admin, domain, tenant.id, input.owner.organizationId,
+        `Readable ${input.product} agent mail of Visca organization ${input.owner.organizationId} in tenant ${input.owner.tenantId}`,
+      );
+      await this.#invalidateCaches(session.apiUrl, admin);
+      return { domain, created: made.created };
+    } catch (error) {
+      // Another organization made it between the lookup and the create.
+      const raced = await this.#findDomain(session.apiUrl, admin, domain);
+      if (raced) {
+        const held = await this.#registryObject(session.apiUrl, admin, 'Domain', raced);
+        if (optionalId(held.memberTenantId) !== tenant.id) throw new ReadableLabelTakenError();
+        return { domain, created: false };
+      }
+      throw error;
+    }
+  }
+
+  /** Whether `domain` is exactly one label under `product`'s readable agent mail domain. */
+  isReadableLabelDomain(domain: string, product: Product): boolean {
+    const base = this.#config.customerDomains.organizationMailboxes?.readableDomains?.[product];
+    if (!base || !domain.endsWith(`.${base}`)) return false;
+    return /^[a-z0-9-]+$/u.test(domain.slice(0, -base.length - 1));
   }
 
   async bootstrapIfNeeded(): Promise<boolean> {
@@ -1318,7 +1460,8 @@ export class StalwartClient {
       // sending domain at the relay, which would accept the message and bounce it.
       const senderDomain = splitAddress(from)[1];
       const platformDomain = this.#config.mailDomain;
-      const platformSender = senderDomain === platformDomain || senderDomain.endsWith(`.${platformDomain}`);
+      const platformSender = [platformDomain, ...this.#readableAgentMailBases()]
+        .some((base) => senderDomain === base || senderDomain.endsWith(`.${base}`));
       // A customer agent domain is a sending domain only once it is active at
       // the domain service and verified by the sending provider, and only for
       // the tenant that owns it.
