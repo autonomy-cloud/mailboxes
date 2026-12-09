@@ -287,3 +287,43 @@ describe('mail from outside is marked unscreened', () => {
     expect(sent).toMatchObject({ direction: 'outbound', origin: 'internal', unscreened: false });
   });
 });
+
+describe('sender verification', () => {
+  const read = async (client: StalwartClient, mailboxId: string) => {
+    const [latest] = (await client.listOrganizationMailboxMessages({ owner, mailboxId, product: 'town', limit: 1 })).messages;
+    return client.getOrganizationMailboxMessage({ owner, mailboxId, product: 'town', messageId: latest!.id });
+  };
+  const outside = (from: string) => [
+    `From: Pat <${from}>`, `To: bob@${domain}`, 'Subject: Hi', 'Message-ID: <hi@person.example>',
+    'Content-Type: text/plain; charset=UTF-8', '', 'hello',
+  ].join('\r\n');
+
+  it('marks mail from a mailbox of the same organization as organization', async () => {
+    const { client, sender, mail } = await setup();
+    await sender.send(mail());
+    expect((await read(client, 'bob')).sender_verification).toBe('organization');
+    expect((await read(client, 'ada')).sender_verification).toBe('none');
+  });
+
+  it('trusts only this server\'s own top Authentication-Results, aligned with From', async () => {
+    const { fake, client } = await setup();
+    const cases: [string, string | undefined, string][] = [
+      ['pat@person.example', 'mail.visca.test; spf=pass smtp.mailfrom=person.example;\r\n\tdkim=pass header.d=person.example;\r\n\tdmarc=pass (p=reject) header.from=person.example', 'dmarc_aligned'],
+      ['pat@person.example', 'mail.visca.test; dmarc=fail header.from=person.example', 'none'],
+      ['pat@person.example', 'mail.visca.test; dmarc=pass header.from=other.example', 'none'],
+      ['pat@person.example', 'mx.forger.example; dmarc=pass header.from=person.example', 'none'],
+      ['pat@person.example', undefined, 'none'],
+    ];
+    for (const [from, results, expected] of cases) {
+      fake.deliverFromOutside(`bob@${domain}`, outside(from), results);
+      expect((await read(client, 'bob')).sender_verification, String(results)).toBe(expected);
+    }
+  });
+
+  it('ignores a forged pass header the sender put below the server\'s own', async () => {
+    const { fake, client } = await setup();
+    const raw = `Authentication-Results: mail.visca.test; dmarc=pass header.from=person.example\r\n${outside('pat@person.example')}`;
+    fake.deliverFromOutside(`bob@${domain}`, raw, 'mail.visca.test; dmarc=fail header.from=person.example');
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+  });
+});

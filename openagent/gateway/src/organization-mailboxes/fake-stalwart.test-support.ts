@@ -155,7 +155,9 @@ export class FakeStalwart {
         // The server's trace headers: only on mail received over SMTP.
         'header:Received:all': headers.has('received') ? [headers.get('received')] : [],
         'header:Return-Path:all': headers.has('return-path') ? [headers.get('return-path')] : [],
-        'header:Authentication-Results:all': headers.has('authentication-results') ? [headers.get('authentication-results')] : [],
+        // Every Authentication-Results header, top first, as JMAP's `:all` gives them.
+        'header:Authentication-Results:all': [...email.raw.split(/\r\n\r\n/u)[0]!.replace(/\r\n[ \t]+/gu, ' ')
+          .matchAll(/^Authentication-Results:(.*)$/gimu)].map((match) => match[1]!),
         textBody: textBody.map(({ partId, type }) => ({ partId, type })),
         bodyValues: Object.fromEntries(parts.map(({ partId, value }) => [partId, { value }])),
       }];
@@ -164,10 +166,11 @@ export class FakeStalwart {
   }
 
   /** Mail that arrived over SMTP from outside: the server prepends its trace headers. */
-  deliverFromOutside(address: string, raw: string): void {
+  deliverFromOutside(address: string, raw: string, authenticationResults?: string): void {
     const account = this.accountByAddress(address);
     if (!account) throw new Error(`No account for ${address}`);
-    const trace = 'Received: from mx.outside.example by mail.visca.test (Stalwart SMTP) with ESMTP\r\n' +
+    const trace = (authenticationResults === undefined ? '' : `Authentication-Results: ${authenticationResults}\r\n`) +
+      'Received: from mx.outside.example by mail.visca.test (Stalwart SMTP) with ESMTP\r\n' +
       'Return-Path: <eve@outside.example>\r\n';
     this.#store(String(account.id), trace + raw, { [this.#inbox(String(account.id))]: true }, {});
   }

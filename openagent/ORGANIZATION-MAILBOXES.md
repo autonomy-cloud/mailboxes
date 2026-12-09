@@ -318,6 +318,22 @@ Mail an agent sends through a client over SMTP submission is therefore also
 risk (unverified sender even when `from` is a colleague, links and
 attachments unchecked).
 
+### Sender verification
+
+`messages/get` also answers `sender_verification` for an arrived message:
+
+- `organization`: `internal`, and the `from` domain belongs to the mailbox's own
+  organization (another of its mailboxes).
+- `dmarc_aligned`: `outside`, and the top-most `Authentication-Results` header,
+  the one this server wrote (its authserv-id is `STALWART_SERVER_HOSTNAME`),
+  says `dmarc=pass` with `header.from` equal to the `from` domain. A sender can
+  add more of those headers but only below the server's, so no other one is read.
+- `none`: anything else, and every outbound copy.
+
+It says who sent the message, not whether its content is safe. A product still
+screens the content, and decides on its own whether that sender may reach its
+agent.
+
 ## New-mail notices
 
 When the mail server reports a message delivered into an organization mailbox

@@ -242,7 +242,19 @@ export type OrganizationMailMessageSummary = {
   received_at: string | null;
 };
 
+/**
+ * Who the sender of an arrived message is known to be, decided by this server:
+ * - `organization`: delivered from an account on this server whose `from`
+ *   address is on a domain of the mailbox's own organization.
+ * - `dmarc_aligned`: received over SMTP, and this server's own (top-most)
+ *   `Authentication-Results` says `dmarc=pass` for the `from` domain. Headers
+ *   below it were added by others and are never read.
+ * - `none`: anything else, and every outbound copy.
+ */
+export type SenderVerification = 'organization' | 'dmarc_aligned' | 'none';
+
 export type OrganizationMailMessage = OrganizationMailMessageSummary & {
+  sender_verification: SenderVerification;
   reply_to: string[];
   text: string;
   message_id: string | null;
@@ -302,6 +314,22 @@ function messageOrigin(email: Record<string, unknown>): 'internal' | 'outside' {
   return TRACE_HEADER_PROPERTIES.every((property) => Array.isArray(email[property]) && (email[property] as unknown[]).length === 0)
     ? 'internal'
     : 'outside';
+}
+
+/**
+ * Whether one raw `Authentication-Results` value was written by `authservId`
+ * (this server) and says `dmarc=pass` with `header.from` equal to `fromDomain`.
+ */
+export function dmarcPassFor(raw: string, authservId: string, fromDomain: string): boolean {
+  // Unfold, and drop comments: `dmarc=pass (p=reject) header.from=x`.
+  const unfolded = raw.replace(/\r?\n[ \t]+/gu, ' ').replace(/\([^()]*\)/gu, ' ');
+  const [server, ...results] = unfolded.split(';').map((part) => part.trim());
+  // The authserv-id may carry a version: `mail.example 1`.
+  if (!server || server.split(/\s+/u)[0]?.toLowerCase() !== authservId.toLowerCase()) return false;
+  return results.some((result) => {
+    const words = result.toLowerCase().split(/\s+/u);
+    return words[0] === 'dmarc=pass' && words.includes(`header.from=${fromDomain.toLowerCase()}`);
+  });
 }
 
 function messageSummary(email: Record<string, unknown>, mailboxId: string, roles: Map<string, string>): OrganizationMailMessageSummary {
@@ -1117,8 +1145,10 @@ export class StalwartClient {
     const [email] = await this.#emails(session.apiUrl, admin, found.accountId, [input.messageId], MESSAGE_PROPERTIES, true);
     if (!email) throw new MessageNotFoundError();
     const roles = await this.#mailboxRoles(session.apiUrl, admin, found.accountId);
+    const summary = messageSummary(email, input.mailboxId, roles);
     return {
-      ...messageSummary(email, input.mailboxId, roles),
+      ...summary,
+      sender_verification: await this.#senderVerification(session.apiUrl, admin, found.tenantId, summary, email),
       reply_to: addressList(email.replyTo),
       text: messageText(email),
       message_id: angleAddress(firstString(email.messageId)),
@@ -1127,6 +1157,29 @@ export class StalwartClient {
         .filter((value): value is string => typeof value === 'string')
         .map((value) => `<${value}>`),
     };
+  }
+
+  async #senderVerification(
+    apiUrl: string,
+    admin: string,
+    tenantId: string,
+    summary: OrganizationMailMessageSummary,
+    email: Record<string, unknown>,
+  ): Promise<SenderVerification> {
+    if (summary.direction !== 'inbound' || !summary.from) return 'none';
+    const fromDomain = summary.from.slice(summary.from.lastIndexOf('@') + 1);
+    if (!fromDomain || !summary.from.includes('@')) return 'none';
+    if (summary.origin === 'internal') {
+      const domainId = await this.#findDomain(apiUrl, admin, fromDomain);
+      if (!domainId) return 'none';
+      const domain = await this.#optionalRegistryObject(apiUrl, admin, 'Domain', domainId);
+      return domain && optionalId(domain.memberTenantId) === tenantId ? 'organization' : 'none';
+    }
+    const results = email['header:Authentication-Results:all'];
+    const top = Array.isArray(results) ? results[0] : undefined;
+    return typeof top === 'string' && dmarcPassFor(top, this.#config.stalwartServerHostname, fromDomain)
+      ? 'dmarc_aligned'
+      : 'none';
   }
 
   async #readableOrganizationMailbox(apiUrl: string, admin: string, input: OrganizationMailboxRef): Promise<OrganizationMailboxRecord> {
