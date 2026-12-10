@@ -155,7 +155,11 @@ export class FakeStalwart {
         // The server's trace headers: only on mail received over SMTP.
         'header:Received:all': headers.has('received') ? [headers.get('received')] : [],
         'header:Return-Path:all': headers.has('return-path') ? [headers.get('return-path')] : [],
-        'header:Authentication-Results:all': headers.has('authentication-results') ? [headers.get('authentication-results')] : [],
+        // Every Authentication-Results header, top first, as JMAP's `:all` gives them.
+        'header:Authentication-Results:all': [...email.raw.split(/\r\n\r\n/u)[0]!.replace(/\r\n[ \t]+/gu, ' ')
+          .matchAll(/^Authentication-Results:(.*)$/gimu)].map((match) => match[1]!),
+        // Every header field in order, values in raw form (leading space and folding kept), as JMAP's `headers`.
+        headers: rawHeaders(email.raw),
         textBody: textBody.map(({ partId, type }) => ({ partId, type })),
         bodyValues: Object.fromEntries(parts.map(({ partId, value }) => [partId, { value }])),
       }];
@@ -164,11 +168,42 @@ export class FakeStalwart {
   }
 
   /** Mail that arrived over SMTP from outside: the server prepends its trace headers. */
-  deliverFromOutside(address: string, raw: string): void {
+  deliverFromOutside(address: string, raw: string, authenticationResults?: string): void {
     const account = this.accountByAddress(address);
     if (!account) throw new Error(`No account for ${address}`);
-    const trace = 'Received: from mx.outside.example by mail.visca.test (Stalwart SMTP) with ESMTP\r\n' +
+    const trace = (authenticationResults === undefined ? '' : `Authentication-Results: ${authenticationResults}\r\n`) +
+      'Received: from mx.outside.example (mx.outside.example [192.0.2.1])\r\n' +
+      '\tby mail.visca.test (Stalwart SMTP) with ESMTPS id 1A2B3C;\r\n\tThu, 3 Dec 2026 10:00:00 +0000\r\n' +
       'Return-Path: <eve@outside.example>\r\n';
+    this.#store(String(account.id), trace + raw, { [this.#inbox(String(account.id))]: true }, {});
+  }
+
+  /** Mail delivered from another account on this server without SMTP: no trace headers. */
+  deliverLocally(address: string, raw: string): void {
+    const account = this.accountByAddress(address);
+    if (!account) throw new Error(`No account for ${address}`);
+    this.#store(String(account.id), raw, { [this.#inbox(String(account.id))]: true }, {});
+  }
+
+  /** The raw message of the newest mail in the account holding `address`. */
+  latestRaw(address: string): string {
+    const account = this.accountByAddress(address);
+    const raw = account && this.emails.get(String(account.id))?.at(-1)?.raw;
+    if (!raw) throw new Error(`No mail for ${address}`);
+    return raw;
+  }
+
+  /**
+   * Mail a client submitted after logging in (SMTP submission, as a Cast agent
+   * mailbox can): the server prepends its `Received ... with ESMTPSA` and adds
+   * no `Authentication-Results` of its own, so any in `raw` are the client's.
+   */
+  submitAuthenticated(address: string, raw: string): void {
+    const account = this.accountByAddress(address);
+    if (!account) throw new Error(`No account for ${address}`);
+    const trace = 'Received: from client.example (client.example [192.0.2.9])\r\n' +
+      '\tby mail.visca.test (Stalwart SMTP) with ESMTPSA id 4D5E6F;\r\n\tThu, 3 Dec 2026 10:00:00 +0000\r\n' +
+      'Return-Path: <agent@agents.visca.test>\r\n';
     this.#store(String(account.id), trace + raw, { [this.#inbox(String(account.id))]: true }, {});
   }
 
@@ -361,6 +396,20 @@ function parseMessage(raw: string): { headers: Map<string, string>; text?: strin
     decodePart(`Content-Type: ${contentType}\r\n\r\n${body}`);
   }
   return result;
+}
+
+function rawHeaders(raw: string): Array<{ name: string; value: string }> {
+  const fields: Array<{ name: string; value: string }> = [];
+  for (const line of raw.split('\r\n\r\n')[0]!.split('\r\n')) {
+    const last = fields.at(-1);
+    if (/^[ \t]/u.test(line) && last) {
+      last.value += `\r\n${line}`;
+      continue;
+    }
+    const at = line.indexOf(':');
+    if (at > 0) fields.push({ name: line.slice(0, at), value: line.slice(at + 1) });
+  }
+  return fields;
 }
 
 function decodeHeader(value: string): string {

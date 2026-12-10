@@ -42,7 +42,7 @@ All `POST`, JSON bodies, every body carries `tenant_id`, `organization_id` and `
 | `send-limit` | `sends_per_hour` (1–10000) | `200 {address, sendsPerHour}` |
 | `send` | `from`, `to`, `cc`, `bcc`, `subject`, `text` and/or `html`, `messageId`, `inReplyTo?`, `references[]`, `attachments[]`, `external_approval?` (below); header `Idempotency-Key?` | `202 {accountId, emailId, submissionId, messageId, externalRecipientCount}` |
 | `messages/list` | `cursor?`, `limit?` (1–50, default 20) | `200 {messages: [summary], next_cursor}` newest first |
-| `messages/get` | `message_id` | `200 {summary…, reply_to[], text, message_id, in_reply_to, references[]}` |
+| `messages/get` | `message_id` | `200 {summary…, sender_verification, headers, reply_to[], text, message_id, in_reply_to, references[]}` |
 | `external-mail/pause` | `mailbox_id?`, `reason?` (≤200, one line) | `200 {scope, paused, pauses[]}` (below) |
 | `external-mail/resume` | `mailbox_id?` | `200 {scope, paused, pauses[]}` |
 | `external-mail/status` | `mailbox_id?` | `200 {external_enabled, organization: {paused, pauses[]}, mailbox?: {paused, pauses[]}}` |
@@ -58,6 +58,14 @@ can check. `direction` is `outbound` for the copy of mail this mailbox sent.
 `message_id`, `in_reply_to` and `references` are in header form (`<id@host>`),
 ready to send back as `inReplyTo` / `references` on a reply. `text` is the
 plain-text parts (an HTML-only message reduced to text), cut at 1 MiB.
+
+`headers` holds the screening headers a product needs for its automated-mail
+screen and loop guard, only those present: `auto-submitted`, `precedence`,
+`list-id`, `list-unsubscribe` and `x-auto-response-suppress` (lower-case
+names; the first value of each in the message, unfolded, trimmed, at most 256
+characters). `in_reply_to` is answered on its own. Any sender can write these
+headers, so they only help to stay quiet (a product skips mail that says it is
+automated), never to trust a message.
 
 `origin` is `outside` and `unscreened` is `true` for every arrived message the
 mail server received over SMTP, which is all mail from outside this server
@@ -314,9 +322,115 @@ takes over SMTP and to none it delivers from its own accounts, and a sender can
 add those headers but not remove the server's. A message is `internal` only
 when it has none of them (checked against the deployed mail-server image).
 Mail an agent sends through a client over SMTP submission is therefore also
-`outside`: the safe direction. Products must treat unscreened mail as high
+`outside`: the safe direction. For such a session the server writes `with
+ESMTPA` or `ESMTPSA` in its `Received` (the client logged in, RFC 3848) and
+adds no `Authentication-Results` of its own, so any there are the client's. Products must treat unscreened mail as high
 risk (unverified sender even when `from` is a colleague, links and
 attachments unchecked).
+
+### Sender verification
+
+`messages/get` also answers `sender_verification` for an arrived message. It
+reads the message's header fields in order (the mail server's JMAP `headers`
+property), never only the presence or absence of trace headers:
+
+- `organization`: the message carries exactly one `X-Visca-Sender` mark that
+  this gateway wrote and signed when it sent the message from a mailbox of
+  the reading mailbox's own tenant and organization (below).
+- `dmarc_aligned`: both of these, each the first header of its name in the
+  message:
+  - the first `Received` is this server's own for this hop (`by
+    <STALWART_SERVER_HOSTNAME>`), from an unauthenticated SMTP session (`with
+    SMTP`, `ESMTP` or `ESMTPS`). Anything else, a protocol ending in `A`
+    (`ESMTPA`, `ESMTPSA`, `LMTPA`: a client that logged in, such as a Cast
+    agent mailbox with submission credentials) or none, is refused;
+  - the first `Authentication-Results` names this server (its authserv-id is
+    `STALWART_SERVER_HOSTNAME`) and says `dmarc=pass` with `header.from`
+    equal to the `from` domain.
+- `none`: anything else, and every outbound copy.
+
+`dmarc_aligned` relies on the mail server prepending its own
+`Authentication-Results` to every message of an unauthenticated SMTP session:
+a sender can add more of those headers but only below the server's, while a
+client that logged in can put its own on top, which is why the `Received`
+check comes first. The deployment repository does not pin that setting yet
+(the mail server's default adds it); a server without it would let the first
+`Authentication-Results` be the sender's own, so pin it before relying on
+`dmarc_aligned`.
+
+**The organization mark.** When the gateway submits an organization-mailbox
+send whose every recipient is an address of the sender's own organization, it
+adds
+
+```
+X-Visca-Sender: v1; t=<tenant_id>; o=<organization_id>; m=<mailbox_id>; s=<hex>
+```
+
+where `s` is HMAC-SHA256 over `v1|<tenant_id>|<organization_id>|<mailbox_id>|<Message-ID>`
+(the Message-ID without angle brackets). The key is HKDF-SHA256 of the mail
+server admin password (`STALWART_ADMIN_PASSWORD`) with info
+`visca-organization-sender-v1`: every gateway replica already holds that
+password and no product ever sees it, so no new secret is deployed, and HKDF
+keeps the MAC key apart from the password itself. Changing the password turns
+earlier marks into `none`, the safe direction.
+
+- Products send JSON, never raw headers, so only the gateway writes the mark.
+  A client submitting over SMTP can write the header but cannot compute `s`.
+- A mark copied onto a message with another Message-ID, a mark of another
+  organization, two marks, or none: `none`.
+- Mail that also goes to anyone outside the organization carries no mark, so
+  a mark never reaches someone who could resend it with its Message-ID.
+  Its organization recipients read it as `none`.
+
+`origin` and `unscreened` are unchanged and still come from the trace headers.
+
+It says who sent the message, not whether its content is safe. A product still
+screens the content, and decides on its own whether that sender may reach its
+agent.
+
+## New-mail notices
+
+When the mail server reports a message delivered into an organization mailbox
+(its `message-ingest.*` event to `POST /v1/mail-events/ingest`, the same signed
+hook Cast's agent mailboxes use), the gateway tells the product that holds the
+mailbox. Only an `active` mailbox is announced, only to the product its marker
+names, and only when the account, its domain and the organization's tenant
+agree; anything else is ignored.
+
+```http
+POST <ORGANIZATION_MAILBOX_EVENT_URLS[product]>
+Content-Type: application/json
+X-Visca-Mail-Timestamp: 1800000000
+X-Visca-Mail-Signature: sha256=<hex HMAC-SHA256 over "<timestamp>.<body>">
+
+{"event":"message.received","event_id":"mail:<account>:<email>","tenant_id":"…",
+ "organization_id":"…","mailbox_id":"…","message_id":"…"}
+```
+
+The notice says which message arrived, nothing of its content. The product
+reads it back through `messages/get` with its product token, so a forged or
+replayed notice reaches only mail the product could already read. Receivers
+refuse a timestamp more than five minutes away and dedupe on `event_id`.
+
+Each event is delivered on its own, within 10 seconds, and one failing does
+not stop the others in the batch (or Cast forwarding):
+
+- **2xx**: done.
+- **4xx** (but 408 and 429), for example 401 for a wrong secret: permanent.
+  The gateway logs `organization_mailbox.new_mail_dead_letter` with
+  `product`, `organizationId`, `mailboxId` and `status` (no addresses) and
+  treats the event as done; it is not sent again.
+- **5xx, 408, 429, a redirect, a timeout or a network error**: for now. The
+  event stays not done.
+
+After every event of the batch, the ingest answers `503` (with the counts,
+`retry` the events failed for now) when any event failed for now, so the mail
+server redelivers the batch; otherwise `202 {accepted, forwarded, notified,
+dead_lettered, ignored, duplicates, retry: 0}`. Events already done are
+answered as duplicates for an hour (per replica), so a redelivery sends only
+what failed. A malformed event refuses the whole batch with 400 before any is
+handed on. The ingest route answers 503 `service_not_configured` when neither
+Cast forwarding nor any product endpoint is configured.
 
 ## Platform agents domain: records for outside delivery (checklist)
 
@@ -421,6 +535,8 @@ zero quotas, marked `state=destroyed`. So:
 | `ORGANIZATION_MAILBOX_APPROVAL_SECRETS` | empty | `town=<secret>[,<next>]`: approval signing secrets; none means no outside mail for that product |
 | `CAST_MAILBOX_EXTERNAL_DELIVERY` | `false` | Cast's own agent mailboxes may mail outside (no approval, caps or pauses there) |
 | `MAIL_ADMIN_TOKEN` | unset | operators' token for clearing automatic pauses |
+| `ORGANIZATION_MAILBOX_EVENT_URLS` | empty | `town=<url>`: where each product is told of new mail; none means the product is not told |
+| `ORGANIZATION_MAILBOX_EVENT_SECRETS` | empty | `town=<secret>[,<next>]`: notice signing secrets (≥ 32 characters, the first signs); required for every product with a URL |
 | `ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR` | `10` | outside recipients per mailbox per hour |
 | `ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR` | `50` | outside recipients per organization per hour |
 | `ORGANIZATION_MAILBOX_EXTERNAL_PAUSE_BOUNCES` / `_COMPLAINTS` | `5` / `2` | per mailbox per 24 hours |
