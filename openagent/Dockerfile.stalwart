@@ -37,7 +37,13 @@ RUN --mount=type=cache,id=openagent-cargo-registry,target=/usr/local/cargo/regis
     mv "/build/target/$(cat /target.txt)/release/stalwart" /stalwart
 
 FROM docker.io/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# Bump when the image scan finds a fixed Debian package the cached upgrade
+# layer predates: the value is part of the RUN below, so a new one rebuilds
+# that layer and the upgrade takes the fix (2026-12-10: libc6/libc-bin
+# 2.41-12+deb13u6). The base digest stays pinned.
+ARG APT_REFRESH=2026-12-10
 RUN export DEBIAN_FRONTEND=noninteractive && \
+    echo "apt refresh ${APT_REFRESH}" && \
     apt-get update && \
     apt-get upgrade -yq && \
     apt-get install -yq --no-install-recommends ca-certificates curl libcap2-bin && \
