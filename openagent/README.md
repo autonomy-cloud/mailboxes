@@ -127,7 +127,10 @@ The gateway uses the event's tenant-scoped account and full email ID to fetch
 the raw RFC 5322 message (hard-capped at 25 MiB), then forwards those bytes as
 `message/rfc822` to `CAST_AGENT_MAIL_WEBHOOK_URL`. The request uses
 `agent-mail-webhook-auth`, `agent-mail-recipient`, `agent-mail-source-id`, and
-optional `agent-mail-message-id` headers. The full email ID is emitted by this fork's
+optional `agent-mail-message-id` headers. Every event of a batch is handled
+even when one fails; the answer is `503` when any failed for now (the mail
+server redelivers, and events already done are answered as duplicates),
+otherwise `202`. The full email ID is emitted by this fork's
 mail-ingest telemetry event; the gateway and mail-server image must therefore
 be promoted together.
 

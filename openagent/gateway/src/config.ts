@@ -1,6 +1,11 @@
 import { z } from 'zod';
 
 import { isOpaqueId, ownerKey } from './customer-domains/hostnames.js';
+import {
+  parseProductEventUrls,
+  productEventEndpoints,
+  type ProductMailEventEndpoints,
+} from './organization-mailboxes/new-mail-events.js';
 
 const url = z.string().url().transform((value) => value.replace(/\/$/, ''));
 
@@ -71,6 +76,11 @@ const environmentSchema = z.object({
   // Each product's secret(s) for signing outside-mail approvals: `town=<secret>[,<next>] cast=<secret>`.
   // A product without one cannot mail outside.
   ORGANIZATION_MAILBOX_APPROVAL_SECRETS: z.string().default(''),
+  // Where each product is told of new mail in its organization mailboxes, and the
+  // secret(s) the notice is signed with (the first signs): `town=https://…` and
+  // `town=<secret>[,<next>]`. A product without a URL is not told.
+  ORGANIZATION_MAILBOX_EVENT_URLS: z.string().default(''),
+  ORGANIZATION_MAILBOX_EVENT_SECRETS: z.string().default(''),
   // Outside recipients per hour, per mailbox and per organization (every mailbox together).
   ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(10),
   ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(100_000).default(50),
@@ -146,6 +156,8 @@ export type CustomerDomainsConfig = {
     recipientScopes: Readonly<Record<'town' | 'cast' | 'mail', RecipientScope>>;
     externalProducts: ReadonlySet<'town' | 'cast' | 'mail'>;
     approvalSecrets: Readonly<Partial<Record<'town' | 'cast' | 'mail', readonly string[]>>>;
+    /** Products told of new mail in their mailboxes; see `organization-mailboxes/new-mail-events.ts`. */
+    events?: ProductMailEventEndpoints;
     externalRecipientsPerHour: number;
     organizationExternalRecipientsPerHour: number;
     feedbackThresholds: {
@@ -348,6 +360,10 @@ function customerDomainsConfig(
       recipientScopes: parseRecipientScopes(parsed.ORGANIZATION_MAILBOX_RECIPIENT_SCOPES),
       externalProducts: parseProducts(parsed.ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS, 'ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS'),
       approvalSecrets: parseProductSecrets(parsed.ORGANIZATION_MAILBOX_APPROVAL_SECRETS, 'ORGANIZATION_MAILBOX_APPROVAL_SECRETS'),
+      events: productEventEndpoints(
+        parseProductEventUrls(parsed.ORGANIZATION_MAILBOX_EVENT_URLS, 'ORGANIZATION_MAILBOX_EVENT_URLS'),
+        parseProductSecrets(parsed.ORGANIZATION_MAILBOX_EVENT_SECRETS, 'ORGANIZATION_MAILBOX_EVENT_SECRETS'),
+      ),
       externalRecipientsPerHour: parsed.ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR,
       organizationExternalRecipientsPerHour: parsed.ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR,
       feedbackThresholds: {
