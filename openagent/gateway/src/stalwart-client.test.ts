@@ -229,6 +229,51 @@ describe('StalwartClient Cast-native provisioning', () => {
     expect(JSON.stringify(requestBody(fetchMock, 7))).not.toContain('privateKey');
   });
 
+  it('signs mail from a readable label domain with its readable parent key', async () => {
+    const signer = (id: string, domainId: string) => registryResponse('x:DkimSignature/get', {
+      list: [{ id, '@type': 'Dkim1RsaSha256', selector: 'cast1', domainId, stage: 'active', publicKey: 'KEY' }],
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(session)))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['base-domain'] }))
+      .mockResolvedValueOnce(registryResponse('x:Domain/query', { ids: ['readable-domain'] }))
+      .mockResolvedValueOnce(registryResponse('x:SenderAuth/set', { updated: { singleton: null } }))
+      .mockResolvedValueOnce(registryResponse('x:DkimSignature/query', { ids: ['dkim-1'] }))
+      .mockResolvedValueOnce(signer('dkim-1', 'base-domain'))
+      .mockResolvedValueOnce(registryResponse('x:Domain/get', { list: [{ id: 'base-domain', dkimManagement: { '@type': 'Manual' } }] }))
+      .mockResolvedValueOnce(registryResponse('x:DkimSignature/query', { ids: ['dkim-2'] }))
+      .mockResolvedValueOnce(signer('dkim-2', 'readable-domain'))
+      .mockResolvedValueOnce(registryResponse('x:Domain/get', { list: [{ id: 'readable-domain', dkimManagement: { '@type': 'Manual' } }] }))
+      .mockResolvedValueOnce(methodResponse())
+      .mockResolvedValueOnce(methodResponse());
+    const client = new StalwartClient({
+      ...config,
+      stalwartConfigureCastMail: true,
+      customerDomains: {
+        ...config.customerDomains,
+        organizationMailboxes: {
+          stateKeyPrefix: 't:', sendsPerHour: 1, maxSendsPerHour: 1, recipientsPerHour: 1, maxRecipients: 1,
+          recipientScopes: { town: 'organization', cast: 'organization', mail: 'organization' },
+          externalProducts: new Set(), approvalSecrets: {}, externalRecipientsPerHour: 1,
+          organizationExternalRecipientsPerHour: 1,
+          feedbackThresholds: { mailboxBounces: 1, mailboxComplaints: 1, organizationBounces: 1, organizationComplaints: 1 },
+          readableDomains: { town: 'agents.town.example.com' },
+        },
+      },
+    }, fetchMock as unknown as typeof fetch);
+
+    await expect(client.ensureCastMailConfiguration()).resolves.toBeUndefined();
+    const signDomain = (requestBody(fetchMock, 3).methodCalls[0]?.[1] as {
+      update: { singleton: { dkimSignDomain: { match: Record<string, { if: string; then: string }> } } };
+    }).update.singleton.dkimSignDomain;
+    expect(signDomain.match['0']?.if).toContain("ends_with(sender_domain, '.agents.town.example.com')");
+    expect(Object.values(signDomain.match)).toContainEqual({
+      if: "sender_domain == 'agents.town.example.com' || ends_with(sender_domain, '.agents.town.example.com')",
+      then: "'agents.town.example.com'",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(12);
+  });
+
   it('creates a tenant-bound workspace domain and tenant-bound mailbox', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify(session)))

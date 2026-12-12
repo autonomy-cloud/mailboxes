@@ -11,8 +11,39 @@ tokens configured every route answers `503 service_not_configured`.
 
 The permanent address is `mbx-<mailbox_id>@org-<organization_id>-<tenant_id>.<OPENAGENT_MAIL_DOMAIN>`.
 It never moves and is never given to another mailbox, even after `destroy`.
-Aliases may use the organization's platform domain or an active agent domain
-of that organization (see `CUSTOMER-DOMAINS.md`).
+Aliases may use the organization's platform domain, its readable label
+domain, or an active agent domain of that organization (see `CUSTOMER-DOMAINS.md`).
+
+### Readable label domains
+
+A product may have a readable agent mail domain (`PRODUCT_AGENT_MAIL_DOMAINS`,
+e.g. `town=agents.town.visca.ai`). An organization claims one label under it,
+and its mailboxes then get readable addresses such as
+`call-pal@acme.agents.town.visca.ai`:
+
+```http
+POST /v1/organization-mailboxes/label
+{"tenant_id":"default","organization_id":"orgacme","label":"acme"}
+→ 201 {"domain":"acme.agents.town.visca.ai","created":true}   (200 when already held)
+```
+
+- The label domain is a mail-server domain in the organization's tenant, so
+  the registry decides who holds it: another organization's label is
+  `409 label_taken` (the product picks another, such as `acme-2`). An
+  organization may hold several labels.
+- A label is one lowercase DNS label (letters, digits, inner hyphens, at most
+  63), never `org-…`, `xn--…` or a reserved name (`mx`, `mail`, `postmaster`,
+  `www`, `bounce`, …): `422 invalid_label`. A product without a readable domain:
+  `409 readable_domain_not_configured`. Only a product holding a mailbox of
+  the organization may claim one (`404 mailbox_not_found`).
+- `ensure` accepts aliases on the organization's own label domains with no
+  domain-service check. Outside mail from them counts as platform mail.
+- Mail from a label domain is DKIM-signed with the readable domain's own key
+  (made at start-up next to the platform domain's, frozen under the same
+  selector). `GET /internal/agent-mail-domains/records` (operators' token,
+  `MAIL_ADMIN_TOKEN`) lists every record a readable domain needs: apex and
+  wildcard MX to the mail host, receive-only SPF and DMARC, and its DKIM key
+  (`dkimReady: false` until the key exists).
 
 ## Product binding
 
@@ -532,6 +563,7 @@ zero quotas, marked `state=destroyed`. So:
 | Variable | Default | |
 |---|---|---|
 | `ORGANIZATION_MAILBOX_EXTERNAL_PRODUCTS` | empty | products whose mailboxes may mail outside (`town cast`) |
+| `PRODUCT_AGENT_MAIL_DOMAINS` | empty | `town=agents.town.visca.ai`: each product's readable agent mail domain; must not overlap `OPENAGENT_MAIL_DOMAIN` or each other |
 | `ORGANIZATION_MAILBOX_APPROVAL_SECRETS` | empty | `town=<secret>[,<next>]`: approval signing secrets; none means no outside mail for that product |
 | `CAST_MAILBOX_EXTERNAL_DELIVERY` | `false` | Cast's own agent mailboxes may mail outside (no approval, caps or pauses there) |
 | `MAIL_ADMIN_TOKEN` | unset | operators' token for clearing automatic pauses |

@@ -10,6 +10,7 @@ import {
   externalMailStatusSchema,
   organizationMailboxAliasRemoveSchema,
   organizationMailboxEnsureSchema,
+  organizationMailboxLabelSchema,
   organizationMailboxMessageGetSchema,
   organizationMailboxMessagesListSchema,
   organizationMailboxRetireSchema,
@@ -35,7 +36,10 @@ import {
   ExternalMailRefusedError,
   InvalidMailboxOwnerError,
   InvalidMessageCursorError,
+  InvalidReadableLabelError,
   MailboxAliasRefusedError,
+  ReadableDomainNotConfiguredError,
+  ReadableLabelTakenError,
   MessageNotFoundError,
   type StalwartClient,
 } from '../stalwart-client.js';
@@ -78,6 +82,9 @@ type OrganizationMailboxes = Pick<
   | 'removeOrganizationMailboxAlias'
   | 'assertOrganizationMailbox'
   | 'assertOrganizationHeldBy'
+  | 'claimReadableLabel'
+  | 'isReadableLabelDomain'
+  | 'readableAgentMailRecords'
 >;
 
 export type RouteHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => Promise<boolean>;
@@ -254,6 +261,20 @@ export function customerDomainRoutes(input: {
       return true;
     }
 
+    // The DNS records each readable agent mail domain needs, for operators.
+    if (url.pathname === '/internal/agent-mail-domains/records' && request.method === 'GET') {
+      if (!config.mailAdminToken) {
+        json(response, 503, { error: 'service_not_configured', message: 'The mail admin token is not configured' });
+        return true;
+      }
+      if (!constantTimeEqual(bearerToken(request), config.mailAdminToken)) {
+        json(response, 401, { error: 'invalid_token', message: 'Valid bearer token required' });
+        return true;
+      }
+      json(response, 200, { domains: await mailboxes.readableAgentMailRecords() });
+      return true;
+    }
+
     // Clearing an automatic (bounce/complaint) pause is a person's decision,
     // taken through the operators' admin token, never by a product.
     if (url.pathname === '/internal/external-mail/clear-automatic' && request.method === 'POST') {
@@ -314,8 +335,28 @@ export function customerDomainRoutes(input: {
         displayName: body.display_name,
         aliases: body.aliases,
         ...(body.sends_per_hour === undefined ? {} : { sendsPerHour: body.sends_per_hour }),
-      }, (hostname) => customerDomains.agentDomainActive(owner, hostname));
+      // A label domain is the organization's once it holds it (the client
+      // checks the tenant); a customer agent domain must also be active.
+      }, async (hostname) => mailboxes.isReadableLabelDomain(hostname, product) ||
+        customerDomains.agentDomainActive(owner, hostname));
       json(response, mailbox.created ? 201 : 200, mailbox);
+      return true;
+    }
+    // The organization's readable label: `<label>.<product's readable domain>`.
+    if (url.pathname === '/v1/organization-mailboxes/label' && request.method === 'POST') {
+      const product = authorizeProduct(request, response);
+      if (!product) return true;
+      const body = organizationMailboxLabelSchema.parse(await readJson(request));
+      const claimed = await mailboxes.claimReadableLabel({
+        owner: { tenantId: body.tenant_id, organizationId: body.organization_id },
+        product,
+        label: body.label,
+      });
+      log({
+        level: 'info', event: 'organization_mailbox.readable_label', product,
+        tenantId: body.tenant_id, organizationId: body.organization_id, domain: claimed.domain, created: claimed.created,
+      });
+      json(response, claimed.created ? 201 : 200, claimed);
       return true;
     }
     if (url.pathname === '/v1/organization-mailboxes/aliases/remove' && request.method === 'POST') {
@@ -560,6 +601,11 @@ function mapError(error: unknown): {
   if (error instanceof OwnerIncompleteError) return { status: 422, code: 'owner_incomplete', message: error.message };
   if (error instanceof InvalidMailboxOwnerError) return { status: 422, code: 'invalid_owner', message: error.message };
   if (error instanceof MailboxAliasRefusedError) return { status: 409, code: 'alias_domain_not_active', message: error.message };
+  if (error instanceof ReadableLabelTakenError) return { status: 409, code: 'label_taken', message: error.message };
+  if (error instanceof InvalidReadableLabelError) return { status: 422, code: 'invalid_label', message: error.message };
+  if (error instanceof ReadableDomainNotConfiguredError) {
+    return { status: 409, code: 'readable_domain_not_configured', message: error.message };
+  }
   if (error instanceof MailboxNotFoundError) return { status: 404, code: 'mailbox_not_found', message: error.message };
   if (error instanceof MailboxOwnedElsewhereError) return { status: 409, code: 'mailbox_owned_elsewhere', message: error.message };
   if (error instanceof MailboxDestroyedError) return { status: 409, code: 'mailbox_destroyed', message: error.message };
