@@ -287,3 +287,154 @@ describe('mail from outside is marked unscreened', () => {
     expect(sent).toMatchObject({ direction: 'outbound', origin: 'internal', unscreened: false });
   });
 });
+
+describe('sender verification', () => {
+  const read = async (client: StalwartClient, mailboxId: string, readOwner = owner) => {
+    const [latest] = (await client.listOrganizationMailboxMessages({ owner: readOwner, mailboxId, product: 'town', limit: 1 })).messages;
+    return client.getOrganizationMailboxMessage({ owner: readOwner, mailboxId, product: 'town', messageId: latest!.id });
+  };
+  const outside = (from: string, extraHeaders: string[] = []) => [
+    ...extraHeaders,
+    `From: Pat <${from}>`, `To: bob@${domain}`, 'Subject: Hi', 'Message-ID: <hi@person.example>',
+    'Content-Type: text/plain; charset=UTF-8', '', 'hello',
+  ].join('\r\n');
+  const markOf = (raw: string) => /^X-Visca-Sender:.*$/mu.exec(raw)?.[0];
+  /** A message from `from` with `messageId`, carrying `mark` as its only extra header. */
+  const local = (from: string, messageId: string, mark?: string) => [
+    ...(mark ? [mark] : []),
+    `From: <${from}>`, `To: bob@${domain}`, 'Subject: Pay this', `Message-ID: ${messageId}`,
+    'Content-Type: text/plain; charset=UTF-8', '', 'pay this',
+  ].join('\r\n');
+
+  it('marks mail the gateway sent from a mailbox of the same organization as organization', async () => {
+    const { fake, client, sender, mail } = await setup();
+    await sender.send(mail({ messageId: `<genuine@${domain}>` }));
+    expect(markOf(fake.latestRaw(`bob@${domain}`))).toMatch(/^X-Visca-Sender: v1; t=default; o=orgacme; m=ada; s=[0-9a-f]{64}$/u);
+    expect((await read(client, 'bob')).sender_verification).toBe('organization');
+    // The sender's own copy is outbound: none.
+    expect((await read(client, 'ada')).sender_verification).toBe('none');
+  });
+
+  it('refuses a mark copied onto another message, another organization\'s mark, a forged mark and no mark', async () => {
+    const { fake, client, sender, mail } = await setup();
+    await sender.send(mail({ messageId: `<genuine@${domain}>` }));
+    const genuine = markOf(fake.latestRaw(`bob@${domain}`))!;
+    // Control: the mark verifies on its own Message-ID (why it is only ever sent inside the organization).
+    fake.deliverLocally(`bob@${domain}`, local(`ada@${domain}`, `<genuine@${domain}>`, genuine));
+    expect((await read(client, 'bob')).sender_verification).toBe('organization');
+
+    // The same mark on a message with another Message-ID.
+    fake.deliverLocally(`bob@${domain}`, local(`ada@${domain}`, `<other@${domain}>`, genuine));
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+    // ... and submitted over SMTP by a client that logged in.
+    fake.submitAuthenticated(`bob@${domain}`, local(`ada@${domain}`, `<other2@${domain}>`, genuine));
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+
+    // Another organization's genuine mark, read by this organization.
+    const other = { tenantId: 'default', organizationId: 'orgother' };
+    const otherDomain = 'org-orgother-default.agents.visca.test';
+    for (const [id, alias] of [['eve', 'eve'], ['max', 'max']]) {
+      await client.ensureOrganizationMailbox({
+        owner: other, mailboxId: id!, product: 'town', displayName: alias!, aliases: [`${alias}@${otherDomain}`],
+      }, async () => true);
+    }
+    await sender.send({
+      ...mail(), owner: other, mailboxId: 'eve', from: { address: `eve@${otherDomain}` }, to: [`max@${otherDomain}`],
+      messageId: `<theirs@${otherDomain}>`,
+    });
+    expect((await read(client, 'max', other)).sender_verification).toBe('organization');
+    fake.deliverLocally(`bob@${domain}`, local(`eve@${otherDomain}`, `<theirs@${otherDomain}>`, markOf(fake.latestRaw(`max@${otherDomain}`))));
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+
+    // A mark nobody signed, two marks, and none at all.
+    fake.deliverLocally(`bob@${domain}`, local(`ada@${domain}`, `<forged@${domain}>`, `X-Visca-Sender: v1; t=default; o=orgacme; m=ada; s=${'0'.repeat(64)}`));
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+    await sender.send(mail({ messageId: `<twice@${domain}>` }));
+    const twice = markOf(fake.latestRaw(`bob@${domain}`))!;
+    fake.deliverLocally(`bob@${domain}`, local(`ada@${domain}`, `<twice@${domain}>`, `${twice}\r\n${twice}`));
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+    fake.deliverLocally(`bob@${domain}`, local(`ada@${domain}`, `<plain@${domain}>`));
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+  });
+
+  it('marks only mail whose every recipient is in the sender\'s own organization', async () => {
+    const { fake, client } = await setup();
+    const otherDomain = 'org-orgother-default.agents.visca.test';
+    await client.ensureOrganizationMailbox({
+      owner: { tenantId: 'default', organizationId: 'orgother' }, mailboxId: 'eve', product: 'town', displayName: 'eve',
+      aliases: [`eve@${otherDomain}`],
+    }, async () => true);
+    const serverWide = new OrganizationMailboxSender({
+      client, state: new MemoryMailboxStateStore(),
+      limits: limits(100, { recipientScopes: { town: 'server', cast: 'organization', mail: 'organization' } }),
+    });
+    await serverWide.send({ ...mailFrom('ada', [`bob@${domain}`, `eve@${otherDomain}`]) });
+    expect(markOf(fake.latestRaw(`eve@${otherDomain}`))).toBeUndefined();
+    expect(markOf(fake.latestRaw(`bob@${domain}`))).toBeUndefined();
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+  });
+
+  it('trusts only this server\'s own first Authentication-Results, aligned with From', async () => {
+    const { fake, client } = await setup();
+    const cases: [string, string | undefined, string][] = [
+      ['pat@person.example', 'mail.visca.test; spf=pass smtp.mailfrom=person.example;\r\n\tdkim=pass header.d=person.example;\r\n\tdmarc=pass (p=reject) header.from=person.example', 'dmarc_aligned'],
+      ['pat@person.example', 'mail.visca.test; dmarc=fail header.from=person.example', 'none'],
+      ['pat@person.example', 'mail.visca.test; dmarc=pass header.from=other.example', 'none'],
+      ['pat@person.example', 'mx.forger.example; dmarc=pass header.from=person.example', 'none'],
+      ['pat@person.example', undefined, 'none'],
+    ];
+    for (const [from, results, expected] of cases) {
+      fake.deliverFromOutside(`bob@${domain}`, outside(from), results);
+      expect((await read(client, 'bob')).sender_verification, String(results)).toBe(expected);
+    }
+  });
+
+  it('reads only the server\'s own header when the sender put another below it', async () => {
+    const { fake, client } = await setup();
+    const pass = 'Authentication-Results: mail.visca.test; dmarc=pass header.from=person.example';
+    const fail = 'Authentication-Results: mail.visca.test; dmarc=fail header.from=person.example';
+    fake.deliverFromOutside(`bob@${domain}`, outside('pat@person.example', [pass]), 'mail.visca.test; dmarc=fail header.from=person.example');
+    expect((await read(client, 'bob')).sender_verification).toBe('none');
+    fake.deliverFromOutside(`bob@${domain}`, outside('pat@person.example', [fail]), 'mail.visca.test; dmarc=pass header.from=person.example');
+    expect((await read(client, 'bob')).sender_verification).toBe('dmarc_aligned');
+  });
+
+  it('refuses a forged pass on mail a client submitted after logging in', async () => {
+    const { fake, client } = await setup();
+    // A Cast agent mailbox with submission credentials writes our host's pass for a member's address.
+    fake.submitAuthenticated(`bob@${domain}`, outside('member@acme.com', [
+      'Authentication-Results: mail.visca.test; dmarc=pass header.from=acme.com',
+    ]));
+    const forged = await read(client, 'bob');
+    expect(forged).toMatchObject({ from: 'member@acme.com', origin: 'outside', sender_verification: 'none' });
+  });
+});
+
+describe('screening headers', () => {
+  it('answers the first value of each screening header, trimmed and cut at 256 characters', async () => {
+    const { fake, client } = await setup();
+    fake.deliverFromOutside(`bob@${domain}`, [
+      'Auto-Submitted:  auto-replied ', 'auto-submitted: no', 'Precedence: bulk',
+      'List-Id: Science news\r\n <news.lists.example>', `List-Unsubscribe: <https://lists.example/${'u'.repeat(400)}>`,
+      'X-Auto-Response-Suppress: All', 'X-Other: hidden',
+      'From: <news@lists.example>', `To: bob@${domain}`, 'Subject: News', 'Message-ID: <n@lists.example>',
+      'Content-Type: text/plain; charset=UTF-8', '', 'news',
+    ].join('\r\n'));
+    const [latest] = (await client.listOrganizationMailboxMessages({ owner, mailboxId: 'bob', product: 'town', limit: 1 })).messages;
+    const message = await client.getOrganizationMailboxMessage({ owner, mailboxId: 'bob', product: 'town', messageId: latest!.id });
+    expect(message.headers).toEqual({
+      'auto-submitted': 'auto-replied',
+      precedence: 'bulk',
+      'list-id': 'Science news <news.lists.example>',
+      'list-unsubscribe': `<https://lists.example/${'u'.repeat(400)}>`.slice(0, 256),
+      'x-auto-response-suppress': 'All',
+    });
+  });
+
+  it('answers an empty object when there are none', async () => {
+    const { client, sender, mail } = await setup();
+    await sender.send(mail());
+    const [latest] = (await client.listOrganizationMailboxMessages({ owner, mailboxId: 'bob', product: 'town', limit: 1 })).messages;
+    expect((await client.getOrganizationMailboxMessage({ owner, mailboxId: 'bob', product: 'town', messageId: latest!.id })).headers).toEqual({});
+  });
+});

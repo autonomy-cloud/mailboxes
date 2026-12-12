@@ -242,4 +242,21 @@ describe('review switches', () => {
     expect(() => loadConfig({ ...castNativeEnvironment, ORGANIZATION_MAILBOX_APPROVAL_SECRETS: 'town=short' })).toThrow();
     expect(() => loadConfig({ ...castNativeEnvironment, ORGANIZATION_MAILBOX_APPROVAL_SECRETS: `other=${a}` })).toThrow();
   });
+
+  it('reads organization mailbox new-mail endpoints, and needs a secret for each URL', () => {
+    expect(loadConfig(castNativeEnvironment).customerDomains.organizationMailboxes?.events).toEqual({});
+    const secret = 'e'.repeat(32);
+    const config = loadConfig({
+      ...castNativeEnvironment,
+      ORGANIZATION_MAILBOX_EVENT_URLS: 'town=http://email-service/email/agent-mailbox/webhooks/visca',
+      ORGANIZATION_MAILBOX_EVENT_SECRETS: `town=${secret}`,
+    });
+    expect(config.customerDomains.organizationMailboxes?.events).toEqual({
+      town: { url: 'http://email-service/email/agent-mailbox/webhooks/visca', secrets: [secret] },
+    });
+    expect(() => loadConfig({
+      ...castNativeEnvironment,
+      ORGANIZATION_MAILBOX_EVENT_URLS: 'town=http://email-service/hook',
+    })).toThrow(/no secret for town/u);
+  });
 });
