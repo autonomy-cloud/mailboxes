@@ -98,6 +98,24 @@ describe('outside mail switches', () => {
       .resolves.toMatchObject({ externalRecipientCount: 0 });
   });
 
+  it('sends approved outside mail from the organization readable label address as platform mail', async () => {
+    const readable: GatewayConfig = {
+      ...publicConfig,
+      customerDomains: {
+        ...publicConfig.customerDomains,
+        organizationMailboxes: { ...publicConfig.customerDomains.organizationMailboxes!, readableDomains: { town: 'agents.town.test' } },
+      },
+    };
+    const { client, sender, mail, submissions } = await setup({ config: readable });
+    await client.claimReadableLabel({ owner, product: 'town', label: 'acme' });
+    await client.ensureOrganizationMailbox({
+      owner, mailboxId: 'ada', product: 'town', displayName: 'ada', aliases: [`ada@${domain}`, 'ada@acme.agents.town.test'],
+    }, async (hostname) => client.isReadableLabelDomain(hostname, 'town'));
+    await expect(sender.send(mail({ from: { address: 'ada@acme.agents.town.test' } })))
+      .resolves.toMatchObject({ externalRecipientCount: 1 });
+    expect(submissions()).toBe(1);
+  });
+
   it('keeps the platform allowlist in force', async () => {
     const { sender, mail } = await setup({ config: { ...publicConfig, externalRecipientPolicy: 'allowlist' } });
     await expect(sender.send(mail())).rejects.toMatchObject({ code: 'external_recipient_not_allowed' });
