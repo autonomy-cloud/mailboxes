@@ -81,6 +81,10 @@ const environmentSchema = z.object({
   // `town=<secret>[,<next>]`. A product without a URL is not told.
   ORGANIZATION_MAILBOX_EVENT_URLS: z.string().default(''),
   ORGANIZATION_MAILBOX_EVENT_SECRETS: z.string().default(''),
+  // Each product's readable agent mail domain: `town=agents.town.visca.ai`. An
+  // organization claims one label under it (`acme.agents.town.visca.ai`) and its
+  // mailboxes get addresses there. A product without one keeps `org-…` addresses.
+  PRODUCT_AGENT_MAIL_DOMAINS: z.string().default(''),
   // Outside recipients per hour, per mailbox and per organization (every mailbox together).
   ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(10),
   ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR: z.coerce.number().int().min(1).max(100_000).default(50),
@@ -158,6 +162,8 @@ export type CustomerDomainsConfig = {
     approvalSecrets: Readonly<Partial<Record<'town' | 'cast' | 'mail', readonly string[]>>>;
     /** Products told of new mail in their mailboxes; see `organization-mailboxes/new-mail-events.ts`. */
     events?: ProductMailEventEndpoints;
+    /** Each product's readable agent mail domain (`PRODUCT_AGENT_MAIL_DOMAINS`). */
+    readableDomains?: Readonly<Partial<Record<'town' | 'cast' | 'mail', string>>>;
     externalRecipientsPerHour: number;
     organizationExternalRecipientsPerHour: number;
     feedbackThresholds: {
@@ -364,6 +370,7 @@ function customerDomainsConfig(
         parseProductEventUrls(parsed.ORGANIZATION_MAILBOX_EVENT_URLS, 'ORGANIZATION_MAILBOX_EVENT_URLS'),
         parseProductSecrets(parsed.ORGANIZATION_MAILBOX_EVENT_SECRETS, 'ORGANIZATION_MAILBOX_EVENT_SECRETS'),
       ),
+      readableDomains: parseReadableDomains(parsed.PRODUCT_AGENT_MAIL_DOMAINS, mailDomain),
       externalRecipientsPerHour: parsed.ORGANIZATION_MAILBOX_EXTERNAL_RECIPIENTS_PER_HOUR,
       organizationExternalRecipientsPerHour: parsed.ORGANIZATION_EXTERNAL_RECIPIENTS_PER_HOUR,
       feedbackThresholds: {
@@ -475,6 +482,31 @@ export function parseProductSecrets(value: string, environmentName: string): Par
     secrets[product] = [...new Set([...(secrets[product] ?? []), ...list])];
   }
   return secrets;
+}
+
+/**
+ * `town=agents.town.visca.ai`: each product's readable agent mail domain. Each
+ * must be a valid mail domain, not the platform agent domain or under it, and
+ * no two products may share one.
+ */
+export function parseReadableDomains(value: string, mailDomain: string): Partial<Record<'town' | 'cast' | 'mail', string>> {
+  const domains: Partial<Record<'town' | 'cast' | 'mail', string>> = {};
+  for (const entry of value.split(/[ ,]+/u).filter(Boolean)) {
+    const separator = entry.indexOf('=');
+    const product = entry.slice(0, separator);
+    if (separator < 0 || (product !== 'town' && product !== 'cast' && product !== 'mail')) {
+      throw new Error('PRODUCT_AGENT_MAIL_DOMAINS entries must be <town|cast|mail>=<domain>');
+    }
+    const domain = validMailDomain(entry.slice(separator + 1), 'PRODUCT_AGENT_MAIL_DOMAINS');
+    if (domain === mailDomain || domain.endsWith(`.${mailDomain}`) || mailDomain.endsWith(`.${domain}`)) {
+      throw new Error('PRODUCT_AGENT_MAIL_DOMAINS must not overlap OPENAGENT_MAIL_DOMAIN');
+    }
+    if (Object.values(domains).some((other) => other === domain || other.endsWith(`.${domain}`) || domain.endsWith(`.${other}`))) {
+      throw new Error('PRODUCT_AGENT_MAIL_DOMAINS must not overlap each other');
+    }
+    domains[product] = domain;
+  }
+  return domains;
 }
 
 /** `town cast`: product names separated by spaces or commas. */
