@@ -9,7 +9,7 @@ import { createCustomerDomains } from './index.js';
 import { customerDomainRoutes } from './routes.js';
 import { outsideMailDigest, signApproval } from '../organization-mailboxes/approval.js';
 import { MemoryMailboxStateStore } from '../organization-mailboxes/state-store.js';
-import { ExternalMailDisabledError, MessageNotFoundError } from '../stalwart-client.js';
+import { ExternalMailDisabledError, MessageNotFoundError, ReadableLabelTakenError } from '../stalwart-client.js';
 import {
   AliasTakenError,
   MailboxDestroyedError,
@@ -94,6 +94,13 @@ async function start(routeConfig: CustomerDomainsConfig = config) {
       getOrganizationMailboxMessage: async () => {
         throw new MessageNotFoundError();
       },
+      claimReadableLabel: async (input) => {
+        mailboxCalls.push(input);
+        if (input.label === 'taken') throw new ReadableLabelTakenError();
+        return { domain: `${input.label}.agents.town.test`, created: input.label === 'acme' };
+      },
+      isReadableLabelDomain: (domain) => domain.endsWith('.agents.town.test'),
+      readableAgentMailRecords: async () => [],
       sendOrganizationMailbox: async (input, options) => {
         if (input.mailboxId === 'abroad') {
           await options?.beforeSubmit?.({ product: 'town', state: 'active', displayName: 'x' }, 1, ['pat@partner.example']);
@@ -343,6 +350,32 @@ describe('organization mailbox routes (product binding)', () => {
     expect((await call('/v1/organization-mailboxes/destroy', { body: { ...owner, mailbox_id: 'm1' } })).status).toBe(401);
   });
 
+  it('claims a readable label for the calling product, and refuses a taken one', async () => {
+    const { call, mailboxCalls } = await start();
+    const claimed = await call('/v1/organization-mailboxes/label', { token: townToken, body: { ...owner, label: 'acme' } });
+    expect(claimed.status).toBe(201);
+    expect(await claimed.json()).toEqual({ domain: 'acme.agents.town.test', created: true });
+    expect((await call('/v1/organization-mailboxes/label', { token: townToken, body: { ...owner, label: 'acme-2' } })).status).toBe(200);
+    const taken = await call('/v1/organization-mailboxes/label', { token: townToken, body: { ...owner, label: 'taken' } });
+    expect(taken.status).toBe(409);
+    expect(await taken.json()).toMatchObject({ error: 'label_taken' });
+    expect((await call('/v1/organization-mailboxes/label', { body: { ...owner, label: 'acme' } })).status).toBe(401);
+    expect(mailboxCalls[0]).toEqual({ owner: { tenantId: 'default', organizationId: 'orgacme' }, product: 'town', label: 'acme' });
+  });
+
+  it('accepts an alias on a readable label domain without asking the domain service', async () => {
+    const { call } = await start();
+    const response = await call('/v1/organization-mailboxes/ensure', {
+      token: townToken, body: { ...owner, mailbox_id: 'm1', display_name: 'Call Pal', aliases: ['call-pal@acme.agents.town.test'] },
+    });
+    expect(response.status).toBe(201);
+  });
+
+  it('lists readable domain records only where an admin token is configured', async () => {
+    const { call } = await start();
+    expect((await call('/internal/agent-mail-domains/records', { method: 'GET', token: townToken })).status).toBe(503);
+  });
+
   it('answers typed errors', async () => {
     const { call } = await start();
     const cases: Array<[string, Record<string, unknown>, number, string]> = [
@@ -476,6 +509,13 @@ describe('outside mail routes', () => {
       token: townToken,
       body: { ...owner, mailbox_id: 'abroad', to: 'pat@partner.example', subject: 's', text: 't', ...extra },
     });
+
+  it('lists readable domain records to the admin token only', async () => {
+    const { call } = await start(externalConfig);
+    expect((await call('/internal/agent-mail-domains/records', { method: 'GET', token: townToken })).status).toBe(401);
+    const listed = await call('/internal/agent-mail-domains/records', { method: 'GET', token: adminToken });
+    expect([listed.status, await listed.json()]).toEqual([200, { domains: [] }]);
+  });
 
   it('types approval, cap and pause refusals', async () => {
     const { call } = await start(externalConfig);
